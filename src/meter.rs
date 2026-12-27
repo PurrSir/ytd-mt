@@ -144,6 +144,27 @@ fn gap_begins(inner: &mut Inner, now: Instant) {
     }
 }
 
+/// The entry a line of yt-dlp's belongs to. yt-dlp announces a merge once,
+/// by both ids (`299+140`), and its last word on each stream names that
+/// stream alone (`299`, then `140`), while the stream's entry may go by the
+/// announcement or by aria2c's id: an entry of the same size is that stream,
+/// not another one. What matches nothing is a stream of its own.
+fn line_key(inner: &Inner, format: &str, total: Option<u64>) -> String {
+    if inner.streams.contains_key(format) {
+        return format.to_string();
+    }
+    total
+        .filter(|total| *total > 0)
+        .and_then(|total| {
+            inner
+                .streams
+                .iter()
+                .find(|(_, stream)| stream.total == total)
+                .map(|(key, _)| key.clone())
+        })
+        .unwrap_or_else(|| format.to_string())
+}
+
 impl Meter {
     pub fn new(expected: u64) -> Self {
         Self {
@@ -197,8 +218,9 @@ impl Meter {
             } => {
                 inner.exact = true;
                 inner.new_stream = false;
-                inner.exact_key = Some(format.to_string());
-                (format.to_string(), downloaded, total, estimated)
+                let key = line_key(&inner, format, total);
+                inner.exact_key = Some(key.clone());
+                (key, downloaded, total, estimated)
             }
             Report::Summary {
                 gid,
@@ -798,5 +820,40 @@ mod tests {
             MIB,
             "the summary is behind: the exact count stands"
         );
+    }
+
+    #[test]
+    fn the_last_word_on_each_stream_of_a_merge_is_not_another_stream() {
+        let start = Instant::now();
+        let (video, audio) = (30 * MIB + 700_000, 3 * MIB + 100_000);
+        let line = |format: &'static str, size: u64| Report::Line {
+            format,
+            downloaded: size,
+            total: Some(size),
+            estimated: false,
+        };
+        let meter = Meter::new(0);
+        // Said once for both streams; nothing is said when the audio begins.
+        meter.started_at(at(start, 0), "299+140");
+        meter.sample_at(at(start, 1), rpc("2089b05ecca3d829", MIB, video));
+        meter.sample_at(at(start, 2), rpc("2089b05ecca3d829", video, video));
+        // yt-dlp's last word on the video names the video alone.
+        meter.sample_at(at(start, 2), line("299", video));
+        let reading = meter.reading_at(at(start, 2));
+        assert_eq!(reading.downloaded, video);
+        assert_eq!(reading.total, video, "the video counts once");
+        // The audio is known by aria2c's id alone, and then named by yt-dlp.
+        meter.sample_at(at(start, 3), rpc("7c1d3e9a5b2f4c6d", 2 * MIB, audio));
+        meter.sample_at(at(start, 4), rpc("7c1d3e9a5b2f4c6d", audio, audio));
+        meter.sample_at(at(start, 4), line("140", audio));
+        let reading = meter.reading_at(at(start, 4));
+        assert_eq!(reading.downloaded, video + audio);
+        assert_eq!(reading.total, video + audio);
+
+        // A stream that goes by yt-dlp's own lines keeps its name for its key.
+        let meter = Meter::new(0);
+        meter.sample_at(at(start, 10), line("18", 5 * MIB));
+        meter.sample_at(at(start, 11), line("18", 6 * MIB));
+        assert_eq!(meter.reading_at(at(start, 11)).total, 6 * MIB);
     }
 }
