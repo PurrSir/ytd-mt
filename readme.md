@@ -1,9 +1,11 @@
-# ytd &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-Desktop video downloader with a GUI and a CLI, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org). Paste a link, see a preview, pick what you want, and follow the download queue.
+**Desktop video downloader with a GUI you can set up and a CLI**, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org). Paste a link, see a preview, pick what you want, and follow the download queue.
+
+![ytd-gui-mt in the amber theme: the queue with a film's video fetched over four connections, each with its speed, above its finished sound track](docs/queue-mt.png)
 
 > [!NOTE]
-> **This is a fork of [danted4/ytd](https://github.com/danted4/ytd).** The original program is there. This page first tells what the fork adds and how to get it, then keeps the original readme, with the fork's additions written into it.
+> **This is a fork of [danted4/ytd](https://github.com/danted4/ytd), named ytd-mt after its programs (`ytd-mt` and `ytd-gui-mt`).** The original program is there. This page first tells what the fork adds and how to get it, then keeps the original readme, with the fork's additions written into it.
 
 ## What this fork adds
 
@@ -19,6 +21,8 @@ The queue's row says what the connections do:
 - how many had to be opened again after a break (`no reconnects` when none).
 
 The speed and the time left are measured over the last twenty seconds of the whole job, both streams of a merge counted. A connection that stays open and brings nothing is noticed: after 30 s without a byte the download is started again from the pieces already there.
+
+![The settings page's downloads tab in the amber theme: downloads at once, connections per download with 4 chosen, and the cover switch](docs/settings-mt.png)
 
 ### A download that survives a bad link
 
@@ -52,13 +56,29 @@ id           type   details
 - Chromium installed as a snap (Ubuntu's) works as a YouTube sign-in.
 - The readme says how to run the GUI on an older Linux distribution.
 
+## A GUI you can set up
+
+Everything of this is on the settings page (the cog at the top right) or on the preview card:
+
+- **appearance:** one of five colour themes (red, green, amber, blue, violet), and on macOS how strongly the theme colour sits on the frosted window.
+- **downloads:** how many downloads run at once (1 to 4), **connections per download** (1, 2, 4, 8 or 16), and whether files get their cover, tags and chapters.
+- **each download:** the folder; MP4, MP3, video only or a single file; the quality and the language of each stream; the file name; and a trim.
+- **YouTube sign-in:** which browser's account to use when YouTube asks you to confirm you are not a bot, or a cookies.txt file.
+- **updates:** the tools' versions and **update tools** (this build does not update itself).
+
+The queue can be searched, and each row paused, resumed, stopped, opened or removed; the list is kept between runs.
+
+![ytd-gui-mt in the amber theme: the preview of Big Buck Bunny with its video and audio choices, each stream ending with its language, and a queue where the film's video is fetched over four connections above two finished rows](docs/gui-mt.png)
+
+Screenshots use Blender Studio's open movies (Creative Commons).
+
 ## Getting this fork
 
 There are no release files: build it from source (Rust 1.85 or newer; on Linux the GUI needs GTK 3, see [Build from source](#build-from-source)):
 
 ```bash
 git clone --branch multi-thread https://github.com/PurrSir/ytd-mt.git
-cd ytd
+cd ytd-mt
 cargo build --release --locked --bin ytd-mt
 cargo build --release --locked --features gui --bin ytd-gui-mt
 ```
@@ -66,35 +86,6 @@ cargo build --release --locked --features gui --bin ytd-gui-mt
 The programs are `target/release/ytd-mt` and `target/release/ytd-gui-mt`. They never update themselves (an update would replace them with the ordinary ytd), and they share the ordinary ytd's settings, cookies and queue, so don't run both at once. Below, read `ytd` as `ytd-mt` and `ytd-gui` as `ytd-gui-mt`.
 
 The fork's branches: `multi-thread` is this build; `fixes` is the original program, under its own names, with what is told under [A download that survives a bad link](#a-download-that-survives-a-bad-link) and [Smaller things](#smaller-things); `main` follows the original.
-
-**ytd-gui-mt**
-
-![ytd-gui-mt in the amber theme: the preview of Big Buck Bunny with its video and audio choices, each stream ending with its language, and a queue where the film's video is fetched over four connections above two finished rows](docs/gui-mt.png)
-
-<table>
-   <tr>
-   <th>
-      a stream over four connections (queue, amber theme)
-   </th>
-   </tr>
-   <tr>
-   <td>
-      <img src="docs/queue-mt.png" alt="Three queue rows: the film's video downloading, with the map of its pieces, four connection speeds, 4 connections and no reconnects, above its finished sound track and another finished video">
-   </td>
-   </tr>
-   <tr>
-   <th>
-      settings (amber theme)
-   </th>
-   </tr>
-   <tr>
-   <td>
-      <img src="docs/settings-mt.png" alt="The settings page's downloads tab with downloads at once, connections per download and the cover switch">
-   </td>
-   </tr>
-</table>
-
-Screenshots use Blender Studio's open movies (Creative Commons).
 
 ## The original readme
 
