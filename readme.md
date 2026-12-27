@@ -57,7 +57,7 @@ id           type   details
 There are no release files: build it from source (Rust 1.85 or newer; on Linux the GUI needs GTK 3, see [Build from source](#build-from-source)):
 
 ```bash
-git clone --branch multi-thread https://github.com/PurrSir/ytd.git
+git clone --branch multi-thread https://github.com/PurrSir/ytd-mt.git
 cd ytd
 cargo build --release --locked --bin ytd-mt
 cargo build --release --locked --features gui --bin ytd-gui-mt
