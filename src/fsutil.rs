@@ -36,13 +36,29 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
 }
 
-/// The default-name rule from the Node CLI: every character that is not an
-/// ASCII letter or digit becomes `-`.
+/// How many bytes of a file name the title may take. Linux and macOS take 255
+/// per name, and the date, the stream and yt-dlp's `.part` and `-Frag12`
+/// additions to it take about 60 more.
+const TITLE_MAX_BYTES: usize = 190;
+
+/// The default-name rule, from the Node CLI: every character that is not a
+/// letter or a digit becomes `-`. The Node CLI counted ASCII only, so a
+/// Russian title came out as `--------------60-------`; any script counts
+/// here, and a title too long for a name is cut at the end of a letter.
 pub fn title_slug(title: &str) -> String {
-    let slug: String = title
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect();
+    let mut slug = String::new();
+    let mut cut = false;
+    for ch in title.chars() {
+        if slug.len() + ch.len_utf8() > TITLE_MAX_BYTES {
+            cut = true;
+            break;
+        }
+        slug.push(if ch.is_alphanumeric() { ch } else { '-' });
+    }
+    // No dash is left hanging where the title was cut.
+    if cut {
+        slug.truncate(slug.trim_end_matches('-').len());
+    }
     if slug.is_empty() {
         "video".to_string()
     } else {
@@ -79,6 +95,44 @@ mod tests {
         assert_eq!(title_slug("Me at the zoo"), "Me-at-the-zoo");
         assert_eq!(title_slug("A/B: c!"), "A-B--c-");
         assert_eq!(title_slug(""), "video");
+    }
+
+    #[test]
+    fn slug_keeps_the_letters_of_every_script() {
+        assert_eq!(
+            title_slug("Как заваривать чай — 60 секунд"),
+            "Как-заваривать-чай---60-секунд"
+        );
+        assert_eq!(title_slug("Обзор №5: что нового?"), "Обзор--5--что-нового-");
+        assert_eq!(title_slug("日本語 123"), "日本語-123");
+        // Not a letter, whatever else it is.
+        assert_eq!(title_slug("👋"), "-");
+    }
+
+    #[test]
+    fn slug_is_cut_to_what_a_name_can_hold() {
+        // A hundred such letters are 300 bytes, and yt-dlp could not create
+        // the file: Linux takes 255 per name, before the date is added.
+        let cats = "猫".repeat(100);
+        assert_eq!(title_slug(&cats), "猫".repeat(63));
+        assert_eq!(title_slug(&format!("{cats}犬")), "猫".repeat(63));
+        assert_eq!(title_slug(&"Дуб".repeat(34)), "Дуб".repeat(31) + "Ду");
+        // The cut lands on a dash: none is left hanging.
+        assert_eq!(
+            title_slug(&format!("{}!!!!猫", "猫".repeat(62))),
+            "猫".repeat(62)
+        );
+        // A title that fits is not touched.
+        assert_eq!(
+            title_slug("Как заваривать чай — 60 секунд"),
+            "Как-заваривать-чай---60-секунд"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_a_typed_name_as_typed() {
+        assert_eq!(sanitize_file_name("Суп: с грибами. "), "Суп- с грибами");
+        assert_eq!(sanitize_file_name("Ёжик\\Выжик"), "Ёжик-Выжик");
     }
 
     #[test]

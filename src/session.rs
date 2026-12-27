@@ -470,6 +470,7 @@ async fn run_job(
             let _slot = slots.acquire(&snapshot).await?;
             snapshot.set_status(STARTING);
             snapshot.set_note(None);
+            snapshot.set_detail(None);
             let progress = ProgressHandle::gui(Arc::clone(&snapshot));
             ytdlp::download(&tools, &request, &progress).await
         }

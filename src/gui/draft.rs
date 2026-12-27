@@ -570,6 +570,7 @@ impl GuiApp {
         };
         self.fetch_seq += 1;
         self.fetch = Fetch::Loading;
+        self.fetch_note = None;
         // A sign-in test still running no longer retries an older link.
         self.cookie_retry = None;
         let _ = self.tx.send(WorkerCmd::Fetch {
@@ -791,6 +792,13 @@ impl GuiApp {
                 card(ui, palette, |ui| {
                     ui.label(RichText::new("fetching video info…").color(palette.dim));
                     paint_progress(ui, palette.fg, palette.row_alt, None, None);
+                    // Said while a dropped connection is waited out.
+                    if let Some(note) = &self.fetch_note {
+                        ui.add(
+                            egui::Label::new(RichText::new(note).size(12.0).color(palette.dim))
+                                .wrap(),
+                        );
+                    }
                 });
             }
             Fetch::Failed(error) => {

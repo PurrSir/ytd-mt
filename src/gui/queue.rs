@@ -200,6 +200,13 @@ fn job_row(ui: &mut egui::Ui, job: &Job, palette: Theme, alt: bool) -> Option<Ro
                     .size(12.0)
                     .color(palette.dim),
             );
+            // Why it waits before a try, or that it is reconnecting: without
+            // it a frozen bar looks like a hang.
+            if let Some(detail) = snap.detail().filter(|_| !finished) {
+                ui.add(
+                    egui::Label::new(RichText::new(detail).size(12.0).color(palette.dim)).wrap(),
+                );
+            }
             if failed {
                 if let Some(error) = snap.error() {
                     ui.add(

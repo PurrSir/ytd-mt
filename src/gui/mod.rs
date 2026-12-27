@@ -127,6 +127,8 @@ pub struct GuiApp {
     url: String,
     fetch_seq: u64,
     fetch: Fetch,
+    /// Why the link is being read again: shown under "fetching video info…".
+    fetch_note: Option<String>,
     /// The preview tile. Kept apart from `fetch` so that fetching the next
     /// link (or a link that fails) leaves it on screen until a new preview
     /// replaces it, or it is queued or dismissed.
@@ -213,6 +215,7 @@ impl GuiApp {
             url: String::new(),
             fetch_seq: 0,
             fetch: Fetch::Idle,
+            fetch_note: None,
             draft: None,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -540,14 +543,23 @@ impl GuiApp {
                         }
                     }
                 }
-                WorkerEvent::Info { seq, url, result } if seq == self.fetch_seq => match result {
-                    Ok(info) => self.show_info(seq, url, info),
-                    Err(error) if cookies::youtube_wants_sign_in(&url, &error) => {
-                        self.cookie_error = None;
-                        self.fetch = Fetch::SignIn { url };
+                WorkerEvent::Info { seq, url, result } if seq == self.fetch_seq => {
+                    self.fetch_note = None;
+                    match result {
+                        Ok(info) => self.show_info(seq, url, info),
+                        Err(error) if cookies::youtube_wants_sign_in(&url, &error) => {
+                            self.cookie_error = None;
+                            self.fetch = Fetch::SignIn { url };
+                        }
+                        Err(error) => self.fetch = Fetch::Failed(error),
                     }
-                    Err(error) => self.fetch = Fetch::Failed(error),
-                },
+                }
+                // The page is being read again after a drop.
+                WorkerEvent::FetchRetry { seq, note } if seq == self.fetch_seq => {
+                    if matches!(self.fetch, Fetch::Loading) {
+                        self.fetch_note = Some(note);
+                    }
+                }
                 WorkerEvent::Thumb { seq, result } => {
                     if let Some(draft) = self.draft.as_mut().filter(|draft| draft.seq == seq) {
                         match result {
@@ -634,7 +646,7 @@ impl GuiApp {
                     ));
                 }
                 // A newer fetch replaced this one.
-                WorkerEvent::Info { .. } => {}
+                WorkerEvent::Info { .. } | WorkerEvent::FetchRetry { .. } => {}
             }
         }
         for event in self.session.drain_events() {

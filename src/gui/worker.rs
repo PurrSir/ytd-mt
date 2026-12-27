@@ -67,6 +67,11 @@ pub(super) enum WorkerEvent {
         url: String,
         result: Result<VideoInfo, String>,
     },
+    /// Reading the page failed on a dropped connection: it is read again.
+    FetchRetry {
+        seq: u64,
+        note: String,
+    },
     Thumb {
         seq: u64,
         result: Result<egui::ColorImage, String>,
@@ -121,9 +126,14 @@ pub(super) fn worker_loop(
                     WorkerEvent::ToolsDone(result.map_err(|e| format!("{e:#}")))
                 }
                 WorkerCmd::Fetch { seq, url, tools } => {
-                    let result = ytdlp::fetch_info(&tools, &url)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
+                    // yt-dlp makes one attempt on the page: read it again
+                    // after a drop, and say so while it waits.
+                    let result = ytdlp::fetch_info_retrying(&tools, &url, |note| {
+                        let _ = events.send(WorkerEvent::FetchRetry { seq, note });
+                        ctx.request_repaint();
+                    })
+                    .await
+                    .map_err(|e| format!("{e:#}"));
                     WorkerEvent::Info { seq, url, result }
                 }
                 WorkerCmd::Thumb { seq, url } => WorkerEvent::Thumb {

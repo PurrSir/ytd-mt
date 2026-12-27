@@ -144,6 +144,8 @@ With auto-update on, `ytd.app` updates itself in place from 4.1.2 on (it replace
 4. Pick the quality, rename the file if you like, and optionally set trim start/end times.
 5. Click **add to queue**, or **dismiss** to drop the preview.
 
+Without a name of your own, the file is named after the video's title: every letter and digit is kept, whatever the language (`Как заваривать чай — 60 секунд` becomes `Как-заваривать-чай---60-секунд`), each other character becomes `-`, and the date and time follow. A title too long for a file name is cut at the end of a letter. A name you type keeps its spaces and punctuation; only the characters a file name can't hold on some system (`< > : " / \ | ? *`) become `-`.
+
 Once the box holds text, the clipboard becomes a **×**: it (or Esc) clears the box, and cancels a link that is loading or failed. A preview that already shows stays until you add it, dismiss it, or fetch another link that loads.
 
 The folder under the link box is where downloads go. Click it to choose another one. Downloads already in the queue keep their folder.
@@ -154,6 +156,9 @@ Queue:
 - Downloads run in parallel up to the limit in settings (default 2).
 - A new download shows **starting** with a sliding bar while yt-dlp reads the video page, then **downloading** with its progress. A trimmed download has no size until it ends, so its bar keeps sliding. If its audio comes out shorter than its video (YouTube can drop the connection while ffmpeg re-encodes a long trim), ytd renames it "<name> (short audio)" and downloads it once more. A second file cut the same way means the video's own audio is shorter: it is kept and the marked one removed. Otherwise the job fails with that reason and keeps the longer file under the marked name, and trying the job again downloads it again. **merging** and **converting** show while ffmpeg finishes the file, then **embedding** while the cover and tags go in. If the cover can't be added, the file is saved without it and its row says **saved without cover**; if the tags can't, it is saved bare (**saved without cover, tags or chapters**).
 - **pause** keeps the partial file and **resume** continues from it. **stop** cancels and deletes the partial files.
+- **A link that keeps dropping is waited out.** When the connection drops, yt-dlp reconnects on its own: 20 tries, sleeping 1 to 10 s between them, and the row says **reconnecting (3/20): connection reset**. If it gives up anyway, the job shows **retrying** with the reason and when the next try comes (5 s, then 10, 20, 40, 60 and 60), and yt-dlp runs again from the partial files. A try that brought more bytes starts those waits over, so a link that drops every few minutes still gets there. Only when seven tries in a row bring nothing does the job fail, with the reason and how long it tried. **pause** and **stop** work while it waits. A failure of the video itself (private, removed, no such format) is not tried again. Reading a link's page is tried again the same way (after 2, 4 and 8 s) when the connection drops.
+
+A video that comes in fragments (HLS, DASH) is never saved with one missing: when a fragment will not download, the job fails and starts again from that fragment, instead of yt-dlp skipping it and finishing the file without it.
 - **search** filters the list by title, link, folder, type, date or status. Esc clears it.
 - Click a title to open its folder. The list is saved between runs.
 
@@ -184,7 +189,7 @@ Supported browsers: Firefox, Chrome, Edge, Brave, Opera, Vivaldi, Chromium, Safa
 
 - **macOS:** Chrome, Edge, Brave and the other Chromium browsers keep the key to their cookies in the keychain, so macOS asks for your login password the first time ytd reads them. Choose **Always Allow**. With **Allow** it asks again for every video, because every fetch and download reads the cookies again. Safari's cookies need Full Disk Access for ytd (System Settings → Privacy & Security). Firefox asks for nothing.
 - **Windows:** Chrome and the other Chromium browsers lock their cookie file while they run (some keep running in the system tray after their window closes), and recent versions encrypt their cookies so that only the browser itself can read them. Closing the browser fixes the lock but not the encryption. Firefox or a cookies.txt file works.
-- **Linux:** Chromium browsers keep the key in the desktop keyring (GNOME Keyring or KWallet), which may ask to be unlocked.
+- **Linux:** Chromium browsers keep the key in the desktop keyring (GNOME Keyring or KWallet), which may ask to be unlocked. Chromium installed as a snap (Ubuntu's) keeps its profiles under `~/snap`, and ytd tells yt-dlp where they are.
 
 A cookies.txt export stops working once the browser that exported it refreshes the session's cookies, which YouTube does often. For one that lasts, export from a session nothing else uses: open a private window, sign in to YouTube, go to `youtube.com/robots.txt`, export the cookies, then close the private window without signing out.
 
@@ -211,7 +216,7 @@ Each command first installs any tool ytd is missing, ytd's own ffmpeg included. 
 | `--kind merged\|audio\|video\|single` | what to download (default `merged`) |
 | `--video <id\|1080p\|best>` | video stream (default: best) |
 | `--audio <id\|best>` | audio stream (default: best) |
-| `--name <file>` | output name, extension optional |
+| `--name <file>` | output name, extension optional; without it the file is named after the video's title, as in the GUI |
 | `--start <t>` `--end <t>` | trim, e.g. `3`, `3:00` or `1:02:03` |
 | `--dir <folder>` | where to save |
 | `--no-embed` | no cover, tags or chapters for this run (the GUI's **add cover, tags and chapters** setting is the default; works with every command) |
@@ -219,6 +224,8 @@ Each command first installs any tool ytd is missing, ytd's own ffmpeg included. 
 Example: `ytd get https://www.youtube.com/watch?v=jNQXAC9IVRw --kind audio --start 3 --end 0:10`
 
 Ctrl-C cancels a download and removes its partial files.
+
+On a link that keeps dropping, a download is run again from its partial files, as in the GUI (see **A link that keeps dropping is waited out** above), and a video's page is read again after 2, 4 and 8 s.
 
 ## Where things go
 
@@ -240,6 +247,8 @@ cargo test --all-features
 ```
 
 On Linux the GUI needs `libgtk-3-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
+
+The Linux release files are built on a current Ubuntu and need a recent glibc: the GUI needs 2.43 or newer, so on an older distribution such as Ubuntu 24.04 (glibc 2.39) it does not start (`version 'GLIBC_2.43' not found`). Build it from source there; it then links to the computer's own glibc.
 
 ## Responsible use
 

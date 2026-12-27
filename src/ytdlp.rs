@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::progress::{
-    DownloadPaused, DownloadStopped, ProgressHandle, CONVERTING, DOWNLOADING, EMBEDDING, MERGING,
-    STARTING,
+    format_eta, DownloadPaused, DownloadStopped, ProgressHandle, CONVERTING, DOWNLOADING,
+    EMBEDDING, MERGING, RETRYING, STARTING,
 };
 use crate::request::{common_args, is_youtube_url, DownloadKind, DownloadRequest};
 use crate::tools::ToolPaths;
@@ -301,6 +301,50 @@ pub async fn fetch_info(tools: &ToolPaths, url: &str) -> Result<VideoInfo> {
     Ok(info)
 }
 
+/// Seconds to wait before a video's page is read again after the connection
+/// dropped. yt-dlp makes one attempt on a page, whatever `--retries` says:
+/// a link that drops for a moment fails the whole fetch.
+pub const FETCH_WAITS: [u64; 3] = [2, 4, 8];
+
+/// [`fetch_info`] again after a connection error, waiting [`FETCH_WAITS`]
+/// between tries and calling `waiting` with what is going on each time.
+/// Any other error comes back at once, and so does the last one once the
+/// waits run out.
+pub async fn fetch_info_retrying(
+    tools: &ToolPaths,
+    url: &str,
+    waiting: impl FnMut(String),
+) -> Result<VideoInfo> {
+    fetch_info_waiting(tools, url, &FETCH_WAITS, waiting).await
+}
+
+/// [`fetch_info_retrying`] with the waits as given (tests pass short ones).
+async fn fetch_info_waiting(
+    tools: &ToolPaths,
+    url: &str,
+    waits: &[u64],
+    mut waiting: impl FnMut(String),
+) -> Result<VideoInfo> {
+    let mut waits = waits.iter().copied();
+    loop {
+        let error = match fetch_info(tools, url).await {
+            Ok(info) => return Ok(info),
+            Err(error) => error,
+        };
+        if !is_connection_error(&format!("{error:#}")) {
+            return Err(error);
+        }
+        let Some(wait) = waits.next() else {
+            return Err(error);
+        };
+        waiting(format!(
+            "{}; reading the page again in {wait} s",
+            short_reason(&format!("{error:#}"))
+        ));
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
 /// A short public video used to check a sign-in when no URL is at hand.
 pub const COOKIE_TEST_URL: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 
@@ -355,6 +399,12 @@ enum Line {
     },
     /// `before_dl`: extraction is over and the transfer begins.
     Start,
+    /// yt-dlp lost the stream and reconnects: `[download] Got error: …`.
+    Retry {
+        /// `3/20`: the try, out of those allowed.
+        attempt: String,
+        reason: String,
+    },
     File(PathBuf),
     Other,
 }
@@ -372,6 +422,15 @@ fn parse_line(line: &str) -> Line {
     }
     if line.starts_with("[ytd-start]") {
         return Line::Start;
+    }
+    // "[download] Got error: (… Connection reset by peer'…). Retrying (3/20)..."
+    if let Some(rest) = line.strip_prefix("[download] Got error:") {
+        if let Some((reason, rest)) = rest.split_once(". Retrying (") {
+            return Line::Retry {
+                attempt: rest.split(')').next().unwrap_or_default().to_string(),
+                reason: reason.trim().to_string(),
+            };
+        }
     }
     if let Some(rest) = line.strip_prefix("[ytd-pp] ") {
         let mut tokens = rest.split_whitespace();
@@ -471,6 +530,114 @@ pub const SAVED_WITHOUT_COVER: &str = "saved without cover";
 /// Shown with a job whose tags could not be added (the cover goes too).
 pub const SAVED_BARE: &str = "saved without cover, tags or chapters";
 
+/// What yt-dlp prints when the connection, not the video, is the problem,
+/// each sign with the few words the queue says for it.
+const CONNECTION_SIGNS: [(&str, &str); 27] = [
+    ("Connection reset by peer", "connection reset"),
+    ("ConnectionResetError", "connection reset"),
+    ("Connection refused", "connection refused"),
+    ("Connection aborted", "connection aborted"),
+    ("Connection broken", "connection broken"),
+    ("RemoteDisconnected", "connection closed early"),
+    ("Remote end closed connection", "connection closed early"),
+    ("Server disconnected", "connection closed early"),
+    ("Empty reply from server", "empty reply from the server"),
+    ("bytes read,", "incomplete read"),
+    ("IncompleteRead", "incomplete read"),
+    ("ProtocolError", "protocol error"),
+    ("SSL_ERROR_SYSCALL", "connection dropped"),
+    ("UNEXPECTED_EOF_WHILE_READING", "connection dropped"),
+    (
+        "EOF occurred in violation of protocol",
+        "connection dropped",
+    ),
+    ("Gateway Timeout", "server error"),
+    ("timed out", "timed out"),
+    (
+        "Temporary failure in name resolution",
+        "name resolution failed",
+    ),
+    ("Name or service not known", "name resolution failed"),
+    ("getaddrinfo failed", "name resolution failed"),
+    ("nodename nor servname", "name resolution failed"),
+    ("Network is unreachable", "no network"),
+    ("No route to host", "no network"),
+    ("Network is down", "no network"),
+    ("Internal Server Error", "server error"),
+    ("Bad Gateway", "server error"),
+    ("Service Unavailable", "server error"),
+];
+
+/// The words for the connection error showing in `text`, if any. yt-dlp
+/// saying it gave up on a stream counts too, whatever the error looked like.
+fn connection_sign(text: &str) -> Option<&'static str> {
+    if let Some((_, words)) = CONNECTION_SIGNS
+        .iter()
+        .find(|(sign, _)| text.contains(sign))
+    {
+        return Some(words);
+    }
+    // "HTTP Error 503", "HTTP Error 524": the server's own failures.
+    if has_5xx(text) {
+        return Some("server error");
+    }
+    ["Got error:", "Giving up after"]
+        .iter()
+        .all(|part| text.contains(part))
+        .then_some("connection dropped")
+}
+
+/// "HTTP Error 500" to "HTTP Error 599".
+fn has_5xx(text: &str) -> bool {
+    let digit = |at: usize| text[at..].starts_with(|c: char| c.is_ascii_digit());
+    text.match_indices("HTTP Error 5")
+        .any(|(at, _)| digit(at + 12) && digit(at + 13))
+}
+
+/// A connection error in a few words, for the queue.
+fn short_reason(text: &str) -> &'static str {
+    connection_sign(text).unwrap_or("connection dropped")
+}
+
+/// Whether a dropped connection, rather than the video or the request, made
+/// yt-dlp fail: a later run then carries on from the partial files.
+pub fn is_connection_error(text: &str) -> bool {
+    connection_sign(text).is_some()
+}
+
+/// yt-dlp failed because the connection dropped (see [`is_connection_error`]).
+/// Added to its error, so [`download_retrying`] can tell those apart.
+#[derive(Debug)]
+struct ConnectionDropped;
+
+impl std::fmt::Display for ConnectionDropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connection dropped")
+    }
+}
+
+/// yt-dlp's `ERROR:` lines: what it failed on. What it only warned about
+/// on the way is not its verdict.
+fn error_lines(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("ERROR:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// yt-dlp's failure, as [`error_line`] words it, marked as a dropped
+/// connection when its errors say so.
+fn failed(stderr: &str) -> anyhow::Error {
+    let error = anyhow::anyhow!("{}", error_line(stderr));
+    if is_connection_error(&error_lines(stderr)) {
+        error.context(ConnectionDropped)
+    } else {
+        error
+    }
+}
+
 /// Byte counts per stream (a merge downloads video, then audio).
 #[derive(Default)]
 struct Totals {
@@ -506,9 +673,24 @@ impl Totals {
 /// counts as cut off (encoders pad the two streams by a few frames).
 const SHORT_AUDIO_SLACK: f64 = 1.0;
 
+/// Bytes gained after a drop before the stream counts as back.
+const RESUMED_BYTES: u64 = 512 * 1024;
+
+/// Seconds to wait before yt-dlp runs again after it gave up on a dropped
+/// connection, one per try. A run that brought more bytes starts the list
+/// over, so a link that drops every few minutes still gets there; when the
+/// tries run out without a byte gained, the job fails.
+pub const RETRY_WAITS: [u64; 6] = [5, 10, 20, 40, 60, 60];
+
 /// Run one download and return the final file. Pause and stop kill yt-dlp
 /// and come back as [`DownloadPaused`] / [`DownloadStopped`]; a later run
 /// with the same request continues from yt-dlp's `.part` files.
+///
+/// A run that fails because the connection dropped is started again after
+/// [`RETRY_WAITS`], from those same files, for as long as each run brings
+/// more bytes (yt-dlp reconnects on its own first; see the `--retries`
+/// arguments in `DownloadRequest::ytdlp_args`). The job shows **retrying**
+/// meanwhile.
 ///
 /// A trim is always checked, also when yt-dlp found the file already there:
 /// when its audio ends well before its video, the audio connection may have
@@ -526,12 +708,92 @@ pub async fn download(
     progress: &ProgressHandle,
 ) -> Result<PathBuf> {
     let mut dropped = None;
-    let file = download_checked(tools, request, progress, &mut dropped).await?;
+    let file = download_retrying(tools, request, progress, &RETRY_WAITS, &mut dropped).await?;
     // Only once the file is final: a trim check can still reject it.
     if let Some(dropped) = dropped {
         progress.set_note(dropped.note());
     }
     Ok(file)
+}
+
+/// [`download`] with the waits as given (tests pass short ones).
+async fn download_retrying(
+    tools: &ToolPaths,
+    request: &DownloadRequest,
+    progress: &ProgressHandle,
+    waits: &[u64],
+    dropped: &mut Option<Dropped>,
+) -> Result<PathBuf> {
+    let result = download_runs(tools, request, progress, waits, dropped).await;
+    // Stopped between two runs, while it waited: yt-dlp was not there to
+    // remove the partial files itself. (A run that was stopped did.)
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(crate::progress::is_stopped)
+    {
+        let request = request.clone();
+        let _ = tokio::task::spawn_blocking(move || remove_partials(&request)).await;
+    }
+    result
+}
+
+/// The runs of [`download_retrying`]: one after another while each brings
+/// more bytes.
+async fn download_runs(
+    tools: &ToolPaths,
+    request: &DownloadRequest,
+    progress: &ProgressHandle,
+    waits: &[u64],
+    dropped: &mut Option<Dropped>,
+) -> Result<PathBuf> {
+    let mut pending = waits.iter().copied();
+    let mut tries = 0;
+    let mut since = Instant::now();
+    let mut had = partial_bytes(&request.partial_dir()).await;
+    loop {
+        tries += 1;
+        let error = match download_checked(tools, request, progress, dropped).await {
+            Ok(file) => return Ok(file),
+            Err(error) => error,
+        };
+        if crate::progress::is_stopped(&error) || crate::progress::is_pause_abort(&error) {
+            return Err(error);
+        }
+        if error.downcast_ref::<ConnectionDropped>().is_none() {
+            return Err(error);
+        }
+        // yt-dlp already reconnected as often as it was told to. A new run
+        // carries on from the partial files; one that added none of its own
+        // means the connection is gone, not just flaky.
+        let has = partial_bytes(&request.partial_dir()).await;
+        if has > had {
+            pending = waits.iter().copied();
+            tries = 0;
+            since = Instant::now();
+        }
+        had = has;
+        let reason = short_reason(&format!("{}", error.root_cause()));
+        let Some(wait) = pending.next() else {
+            bail!(
+                "{}: the connection kept dropping, and {tries} tries in {} brought no more bytes. Check the connection, then try again.",
+                error.root_cause(),
+                format_eta(Some(since.elapsed()))
+            );
+        };
+        let more = pending.clone().count();
+        let after = match more {
+            0 => String::new(),
+            more => format!(" ({more} more after that)"),
+        };
+        progress.set_status(RETRYING);
+        progress.set_rate(None, None);
+        progress.set_detail(Some(&format!("{reason}; trying again in {wait} s{after}")));
+        let waited = controlled(progress, tokio::time::sleep(Duration::from_secs(wait))).await;
+        progress.set_detail(None);
+        waited?;
+        progress.restart_bar();
+    }
 }
 
 /// [`download`] without the closing note; `dropped` says what an embed retry
@@ -545,6 +807,9 @@ async fn download_checked(
     let mut request = request.clone();
     let request = &mut request;
     let mut cover = true;
+    // A new run brings back what the last one left out: it may well manage
+    // it this time.
+    *dropped = None;
     for attempt in 0..2 {
         if attempt > 0 {
             progress.set_status(STARTING);
@@ -792,6 +1057,8 @@ async fn download_once(
     let mut started = false;
     let mut last_step: Option<String> = None;
     let mut totals = Totals::default();
+    // Where the stream stalled, at the last `Line::Retry`.
+    let mut stalled_at: Option<u64> = None;
     let mut file: Option<PathBuf> = None;
     let mut ticker = tokio::time::interval(Duration::from_millis(150));
     while out_open || err_reader.is_some() {
@@ -869,24 +1136,57 @@ async fn download_once(
                 progress.set_estimated(totals.estimated());
                 progress.set_length(totals.total(expected));
                 progress.set_position(totals.downloaded());
-                progress.set_rate(speed, eta);
+                // Right after a drop the stream has not picked up yet: each
+                // new try starts from the same bytes at the old average
+                // speed. Wait for real data before calling it back.
+                let resumed = stalled_at
+                    .is_none_or(|at| totals.downloaded().saturating_sub(at) >= RESUMED_BYTES);
+                if resumed {
+                    stalled_at = None;
+                    progress.set_detail(None);
+                    progress.set_rate(speed, eta);
+                }
             }
-            Line::File(path) => file = Some(path),
-            Line::Postprocess { started, name } => last_step = started.then_some(name),
-            Line::Start | Line::Other => {}
+            // Said under the frozen bar, or a wait of minutes looks like a hang.
+            Line::Retry { attempt, reason } => {
+                stalled_at = Some(totals.downloaded());
+                progress.set_rate(None, None);
+                progress.set_detail(Some(&format!(
+                    "reconnecting ({attempt}): {}",
+                    short_reason(&reason)
+                )));
+            }
+            Line::File(path) => {
+                file = Some(path);
+                progress.set_detail(None);
+            }
+            Line::Postprocess { started, name } => {
+                last_step = started.then_some(name);
+                if started {
+                    progress.set_detail(None);
+                }
+            }
+            Line::Start => {
+                stalled_at = None;
+                progress.set_detail(None);
+            }
+            Line::Other => {}
         }
     }
     let status = child.wait().await.context("yt-dlp did not exit")?;
     if !status.success() {
-        let message = error_line(&stderr);
+        let failure = failed(&stderr);
         if let Some(dropped) = last_step
             .as_deref()
             .and_then(Dropped::after)
             .filter(|_| request.embed)
         {
-            bail!(EmbedFailed { message, dropped });
+            bail!(EmbedFailed {
+                message: format!("{}", failure.root_cause()),
+                dropped,
+            });
         }
-        bail!("{message}");
+        return Err(failure);
     }
     let file = file.context("yt-dlp finished without reporting the output file")?;
     // The final file has been moved out; drop the job's (now empty) folder.
@@ -914,6 +1214,29 @@ pub fn remove_partials(request: &DownloadRequest) {
     if let Some(parts) = dir.parent() {
         let _ = std::fs::remove_dir(parts);
     }
+}
+
+/// Bytes in the job's partial folder: what a run has to show for itself,
+/// however it ended.
+async fn partial_bytes(dir: &Path) -> u64 {
+    let mut bytes = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                bytes += meta.len();
+            }
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -1411,6 +1734,417 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(runs(&dir).len(), 1);
+    }
+
+    /// yt-dlp's last word on a stream it stopped reconnecting to.
+    const GAVE_UP: [&str; 1] = [
+        "ERROR: [download] Got error: (\"Connection broken: ConnectionResetError(104, 'Connection reset by peer')\", ConnectionResetError(104, 'Connection reset by peer')). Giving up after 20 retries",
+    ];
+
+    /// A fake yt-dlp that fails its first `failures` runs with the next line
+    /// of `errors`, adding `grow` bytes to a file in the job's partial
+    /// folder on each, and reports the file after them.
+    #[cfg(unix)]
+    fn flaky_fake(
+        errors: &[&str],
+        failures: usize,
+        grow: usize,
+    ) -> (tempfile::TempDir, ToolPaths, DownloadRequest) {
+        let dir = tempfile::tempdir().unwrap();
+        let request = DownloadRequest {
+            url: "https://example.com/v".into(),
+            title: "clip".into(),
+            kind: DownloadKind::Merged,
+            video_format: None,
+            audio_format: None,
+            name: "clip".into(),
+            dir: dir.path().join("out"),
+            trim_start: None,
+            trim_end: None,
+            expected_size: 0,
+            embed: false,
+        };
+        let parts = request.partial_dir();
+        let parts = parts.display();
+        let root = dir.path().display();
+        let script = dir.path().join("yt-dlp");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 n=$(cat '{root}/count' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{root}/count'\n\
+                 if [ $n -le {failures} ]; then\n\
+                 i=0; while [ $i -lt {grow} ]; do printf x >> '{parts}/clip.f137.mp4.part'; i=$((i+1)); done\n\
+                 sed -n \"$(( (n - 1) % {} + 1 ))p\" '{root}/errors' >&2\n\
+                 exit 1\n\
+                 fi\n\
+                 echo '[ytd-file] /tmp/out.mp4'\n",
+                errors.len()
+            ),
+        );
+        mkdir(&request.partial_dir());
+        std::fs::write(dir.path().join("errors"), errors.join("\n") + "\n").unwrap();
+        let tools = ToolPaths {
+            ytdlp: script,
+            ffmpeg: dir.path().join("ffmpeg"),
+            deno: None,
+            cookies: None,
+        };
+        (dir, tools, request)
+    }
+
+    #[cfg(unix)]
+    fn mkdir(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    /// `download_retrying` for a test, with nothing left out yet.
+    async fn retrying(
+        tools: &ToolPaths,
+        request: &DownloadRequest,
+        progress: &ProgressHandle,
+        waits: &[u64],
+    ) -> Result<PathBuf> {
+        let mut dropped = None;
+        download_retrying(tools, request, progress, waits, &mut dropped).await
+    }
+
+    /// How many times a fake yt-dlp ran.
+    #[cfg(unix)]
+    fn count(dir: &tempfile::TempDir) -> usize {
+        std::fs::read_to_string(dir.path().join("count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// What yt-dlp 2026.12.12 prints when a stream keeps dropping, each
+    /// seen on a server that cut the connection mid-file.
+    #[test]
+    fn a_dropped_connection_is_told_from_other_failures() {
+        for dropped in [
+            "ERROR: [download] Got error: (\"Connection broken: ConnectionResetError(104, 'Connection reset by peer')\", ConnectionResetError(104, 'Connection reset by peer')). Giving up after 10 retries",
+            "ERROR: [download] Got error: HTTPConnectionPool(host='rr1.googlevideo.com', port=443): Read timed out.. Giving up after 10 retries",
+            "ERROR: [download] Got error: 262144 bytes read, 47458304 more expected. Giving up after 10 retries",
+            "ERROR: [generic] video: Unable to download webpage: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (caused by TransportError(...))",
+            "ERROR: [youtube] abc: Unable to download API page: HTTPSConnectionPool(host='www.youtube.com', port=443): Max retries exceeded with url: /youtubei/v1/player (Caused by NewConnectionError(': Failed to establish a new connection: [Errno -3] Temporary failure in name resolution'))",
+            "ERROR: [download] Got error: HTTP Error 503: Service Unavailable. Giving up after 20 retries",
+            "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 524 (caused by <HTTPError 524: 'Server Error'>)",
+        ] {
+            assert!(is_connection_error(dropped), "{dropped}");
+        }
+        assert_eq!(short_reason("Read timed out"), "timed out");
+        assert_eq!(
+            short_reason("ConnectionResetError(104, 'Connection reset by peer')"),
+            "connection reset"
+        );
+        assert_eq!(
+            short_reason("262144 bytes read, 47458304 more expected"),
+            "incomplete read"
+        );
+        assert_eq!(
+            short_reason("Got error: something new. Giving up after 10 retries"),
+            "connection dropped",
+            "yt-dlp gave up on a stream: tried again whatever it was"
+        );
+        for other in [
+            "ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video",
+            "ERROR: [youtube] abc: Video unavailable",
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+            "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 403: Forbidden",
+            "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found",
+            "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 429: Too Many Requests",
+            "ERROR: [youtube] abc: Requested format is not available",
+            "ERROR: Postprocessing: ffmpeg exited with code 1",
+            "the trimmed file's audio stops 57 s before its video, at a different point on each try: the connection to YouTube likely dropped while ffmpeg re-encoded.",
+        ] {
+            assert!(!is_connection_error(other), "{other}");
+        }
+    }
+
+    /// Two drops, then the file: yt-dlp runs a third time and gets there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_connection_is_picked_up_again() {
+        let (dir, tools, request) = flaky_fake(&GAVE_UP, 2, 0);
+        let snapshot = std::sync::Arc::new(crate::progress::JobSnapshot::default());
+        let progress = ProgressHandle::Gui(std::sync::Arc::clone(&snapshot));
+        let file = retrying(&tools, &request, &progress, &[0, 0, 0])
+            .await
+            .unwrap();
+        assert_eq!(file, PathBuf::from("/tmp/out.mp4"));
+        assert_eq!(count(&dir), 3);
+        assert!(
+            snapshot.detail().is_none(),
+            "nothing is said once it is over"
+        );
+    }
+
+    /// A dead connection: the tries run out, and the job fails with
+    /// yt-dlp's reason and how long it went on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_new_bytes_gives_up_with_the_reason() {
+        let (dir, tools, request) = flaky_fake(&GAVE_UP, 10, 0);
+        let error = retrying(&tools, &request, &ProgressHandle::Hidden, &[0, 0])
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("Connection reset by peer"), "{text}");
+        assert!(text.contains("3 tries in"), "{text}");
+        assert!(text.contains("brought no more bytes"), "{text}");
+        assert_eq!(count(&dir), 3);
+    }
+
+    /// A link that drops brings some bytes each time: those start the tries
+    /// over, however many drops.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bytes_gained_start_the_tries_over() {
+        let (dir, tools, request) = flaky_fake(&GAVE_UP, 5, 1024);
+        let file = retrying(&tools, &request, &ProgressHandle::Hidden, &[0, 0])
+            .await
+            .unwrap();
+        assert_eq!(file, PathBuf::from("/tmp/out.mp4"));
+        assert_eq!(
+            count(&dir),
+            6,
+            "two dry runs would have given up on the third"
+        );
+    }
+
+    /// A video that is gone stays failed: only a dropped connection is
+    /// tried again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_failures_are_not_tried_again() {
+        let (dir, tools, request) = flaky_fake(&["ERROR: [youtube] abc: Private video"], 10, 0);
+        let error = retrying(&tools, &request, &ProgressHandle::Hidden, &[0, 0])
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Private video"));
+        assert_eq!(count(&dir), 1);
+    }
+
+    /// Pause while it waits: yt-dlp is not run again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pausing_during_the_wait_stops_the_tries() {
+        let (dir, tools, request) = flaky_fake(&GAVE_UP, 10, 0);
+        let snapshot = std::sync::Arc::new(crate::progress::JobSnapshot::default());
+        let progress = ProgressHandle::Gui(std::sync::Arc::clone(&snapshot));
+        let pauser = {
+            let snapshot = std::sync::Arc::clone(&snapshot);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                snapshot.set_paused(true);
+            })
+        };
+        let download = retrying(&tools, &request, &progress, &[60]);
+        let error = tokio::time::timeout(Duration::from_secs(5), download)
+            .await
+            .expect("the pause went unseen")
+            .unwrap_err();
+        assert!(crate::progress::is_pause_abort(&error));
+        assert_eq!(count(&dir), 1);
+        assert!(snapshot.detail().is_none(), "the wait's words go with it");
+        pauser.await.unwrap();
+    }
+
+    /// Stop while it waits: the partial files go, as they do when yt-dlp is
+    /// stopped mid-stream (it is not running to do it itself).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_during_the_wait_removes_the_partial_files() {
+        let (dir, tools, request) = flaky_fake(&GAVE_UP, 10, 1024);
+        let snapshot = std::sync::Arc::new(crate::progress::JobSnapshot::default());
+        let progress = ProgressHandle::Gui(std::sync::Arc::clone(&snapshot));
+        let stopper = {
+            let snapshot = std::sync::Arc::clone(&snapshot);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                snapshot.request_stop();
+            })
+        };
+        let download = retrying(&tools, &request, &progress, &[60]);
+        let error = tokio::time::timeout(Duration::from_secs(5), download)
+            .await
+            .expect("the stop went unseen")
+            .unwrap_err();
+        assert!(crate::progress::is_stopped(&error));
+        assert_eq!(count(&dir), 1);
+        assert!(
+            !request.partial_dir().exists(),
+            "the bytes the first run brought are gone"
+        );
+        stopper.await.unwrap();
+    }
+
+    /// A warning on the way is not what yt-dlp failed on.
+    #[test]
+    fn only_errors_say_what_failed() {
+        let gone = "WARNING: [youtube] abc: unable to write thumbnail: The read operation timed out\nERROR: [youtube] abc: Private video\n";
+        assert!(failed(gone).downcast_ref::<ConnectionDropped>().is_none());
+        let dropped = "WARNING: [dashsegments] Fragment 5 ...\nERROR: [download] Got error: 0 bytes read, 1048576 more expected. Giving up after 20 retries\nERROR: fragment 6 not found, unable to continue\n";
+        assert!(failed(dropped)
+            .downcast_ref::<ConnectionDropped>()
+            .is_some());
+        assert_eq!(error_lines(dropped).lines().count(), 2);
+    }
+
+    /// A fake yt-dlp that prints `lines` and exits 0.
+    #[cfg(unix)]
+    fn scripted_fake(lines: &[&str]) -> (tempfile::TempDir, ToolPaths, DownloadRequest) {
+        let dir = tempfile::tempdir().unwrap();
+        let request = DownloadRequest {
+            url: "https://example.com/v".into(),
+            title: "clip".into(),
+            kind: DownloadKind::Merged,
+            video_format: None,
+            audio_format: None,
+            name: "clip".into(),
+            dir: dir.path().join("out"),
+            trim_start: None,
+            trim_end: None,
+            expected_size: 0,
+            embed: false,
+        };
+        let script = dir.path().join("yt-dlp");
+        let echoes = lines
+            .iter()
+            .map(|line| format!("echo '{line}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_script(&script, &format!("#!/bin/sh\n{echoes}\n"));
+        let tools = ToolPaths {
+            ytdlp: script,
+            ffmpeg: dir.path().join("ffmpeg"),
+            deno: None,
+            cookies: None,
+        };
+        (dir, tools, request)
+    }
+
+    /// An HLS fragment that keeps failing restarts from nothing each try, so
+    /// its progress never gets past the stall: what the retry says stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_stream_keeps_saying_why() {
+        const STALL: &str =
+            "[download] Got error: 1048576 bytes read, 1048576 more expected. Retrying (1/20)...";
+        const AGAIN: &str = "[ytd] 10000000 118000000 NA 20000000 5 1500";
+        const STALL2: &str =
+            "[download] Got error: 0 bytes read, 1048576 more expected. Retrying (2/20)...";
+        let (_dir, tools, request) = scripted_fake(&[
+            "[ytd-start] 1500",
+            "[ytd] 11000000 118000000 NA 1000 10 1500",
+            STALL,
+            AGAIN,
+            // The next try opens with the same bytes and the old average speed.
+            "[ytd] 11001024 118000000 NA 27000000 4 1500",
+            // A little arrives, then it drops again, as on a link that cuts
+            // every connection short.
+            "[ytd] 11064512 118000000 NA 27000000 4 1500",
+            STALL2,
+        ]);
+        let snapshot = std::sync::Arc::new(crate::progress::JobSnapshot::default());
+        let progress = ProgressHandle::Gui(std::sync::Arc::clone(&snapshot));
+        retrying(&tools, &request, &progress, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            snapshot.detail().as_deref(),
+            Some("reconnecting (2/20): incomplete read")
+        );
+        assert_eq!(
+            snapshot.speed.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no speed while it is not really moving"
+        );
+
+        // More than a little: the stream is back, and nothing is said.
+        let (_dir, tools, request) = scripted_fake(&[
+            "[ytd-start] 1500",
+            "[ytd] 11000000 118000000 NA 1000 10 1500",
+            STALL,
+            AGAIN,
+            "[ytd] 12000000 118000000 NA 20000000 5 1500",
+        ]);
+        let snapshot = std::sync::Arc::new(crate::progress::JobSnapshot::default());
+        let progress = ProgressHandle::Gui(std::sync::Arc::clone(&snapshot));
+        retrying(&tools, &request, &progress, &[])
+            .await
+            .unwrap_err();
+        assert!(snapshot.detail().is_none());
+        assert_eq!(
+            snapshot.speed.load(std::sync::atomic::Ordering::Relaxed),
+            20000000
+        );
+    }
+
+    /// The page is read again after a drop: yt-dlp makes one attempt on it
+    /// itself, whatever `--retries` says.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_page_is_read_again_after_a_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display();
+        let script = dir.path().join("yt-dlp");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 n=$(cat '{root}/count' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{root}/count'\n\
+                 if [ $n -le 2 ]; then echo 'ERROR: [youtube] abc: Unable to download webpage: (\"Connection aborted.\", RemoteDisconnected(\"Remote end closed connection without response\"))' >&2; exit 1; fi\n\
+                 echo '{{\"id\":\"abc\",\"title\":\"Me at the zoo\",\"formats\":[{{\"format_id\":\"18\",\"ext\":\"mp4\",\"vcodec\":\"h264\",\"acodec\":\"mp4a.40.2\"}}]}}'\n"
+            ),
+        );
+        let tools = ToolPaths {
+            ytdlp: script,
+            ffmpeg: dir.path().join("ffmpeg"),
+            deno: None,
+            cookies: None,
+        };
+        let mut said = Vec::new();
+        let info = fetch_info_waiting(&tools, "https://youtu.be/abc", &[0, 0], |note| {
+            said.push(note)
+        })
+        .await
+        .unwrap();
+        assert_eq!(info.title, "Me at the zoo");
+        assert_eq!(said.len(), 2);
+        assert!(
+            said[0].starts_with("connection aborted; reading the page again in 0 s"),
+            "{said:?}"
+        );
+        assert_eq!(count(&dir), 3);
+    }
+
+    #[test]
+    fn retry_line_parses() {
+        assert_eq!(
+            parse_line(
+                "[download] Got error: (\"Connection broken: ConnectionResetError(104, 'Connection reset by peer')\", ConnectionResetError(104, 'Connection reset by peer')). Retrying (3/20)..."
+            ),
+            Line::Retry {
+                attempt: "3/20".into(),
+                reason: "(\"Connection broken: ConnectionResetError(104, 'Connection reset by peer')\", ConnectionResetError(104, 'Connection reset by peer'))".into(),
+            }
+        );
+        let retry = Line::Retry {
+            attempt: "3/20".into(),
+            reason: String::new(),
+        };
+        assert_eq!(status_for(&retry, true), None);
+        assert_eq!(status_for(&retry, false), None);
+        // The last one, with no retry to come, is not a retry.
+        assert_eq!(
+            parse_line(
+                "[download] Got error: 262144 bytes read, 47458304 more expected. Giving up after 10 retries"
+            ),
+            Line::Other
+        );
     }
 
     #[test]

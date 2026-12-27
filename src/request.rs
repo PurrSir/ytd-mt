@@ -208,6 +208,25 @@ impl DownloadRequest {
                 "--progress",
                 "--continue",
                 "--no-mtime",
+                // A stream that keeps dropping: yt-dlp reconnects on its own,
+                // this often and sleeping ever longer (1 s, 2, 4, then at
+                // most 10), before it gives the run up. Its default is 10
+                // tries with almost no pause. A run that gives up anyway is
+                // started again by `ytdlp::download`.
+                "--retries",
+                "20",
+                "--fragment-retries",
+                "20",
+                "--retry-sleep",
+                "http:exp=1:10",
+                "--retry-sleep",
+                "fragment:exp=1:10",
+                // A fragment that will not come is not skipped. yt-dlp would
+                // finish the file without it, and a later run, finding the
+                // file there, would call the job done. Failed instead, the
+                // run leaves its fragments, and the next one goes on from
+                // that fragment.
+                "--abort-on-unavailable-fragments",
                 "--progress-template",
                 "download:[ytd] %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s %(info.format_id)s",
                 "--progress-template",
@@ -219,6 +238,10 @@ impl DownloadRequest {
                 "before_dl:[ytd-start] %(format_id)s",
                 "--print",
                 "after_move:[ytd-file] %(filepath)s",
+                // `--print` silences yt-dlp's other lines, among them
+                // "[download] Got error: … Retrying (3/20)…", which tells that
+                // the stream dropped and is being reconnected.
+                "--no-quiet",
                 "-f",
             ]
             .map(OsString::from),
@@ -391,6 +414,34 @@ mod tests {
     }
 
     #[test]
+    fn yt_dlp_is_told_to_keep_reconnecting() {
+        for kind in DownloadKind::ALL {
+            let joined = strings(&request(kind).ytdlp_args(&tools())).join(" ");
+            assert!(
+                joined.contains("--retries 20 --fragment-retries 20"),
+                "{kind:?}: {joined}"
+            );
+            assert!(
+                joined.contains("--retry-sleep http:exp=1:10 --retry-sleep fragment:exp=1:10"),
+                "{kind:?}: {joined}"
+            );
+            assert!(
+                joined.contains("--abort-on-unavailable-fragments"),
+                "a missing fragment fails the run, it does not leave a hole: {kind:?}"
+            );
+        }
+    }
+
+    /// `--print` silences the rest of yt-dlp's output, the "Retrying (3/20)"
+    /// lines included: they are asked back.
+    #[test]
+    fn yt_dlp_still_speaks_beside_the_prints() {
+        let args = strings(&request(DownloadKind::Merged).ytdlp_args(&tools()));
+        let last = |flag: &str| args.iter().rposition(|a| a == flag).unwrap();
+        assert!(last("--no-quiet") > last("--print"), "{args:?}");
+    }
+
+    #[test]
     fn sign_in_is_passed_to_youtube_only() {
         let mut with_cookies = tools();
         let youtube = "https://www.youtube.com/watch?v=x";
@@ -544,6 +595,9 @@ mod tests {
         assert_eq!(clean_name("clip.mp3", Some("mp4")), "clip.mp3");
         assert_eq!(clean_name("../x", None), "-x");
         assert!(default_name("Me at the zoo").starts_with("Me-at-the-zoo-20"));
+        // A Russian title used to come out as dashes.
+        assert!(default_name("Суп с грибами").starts_with("Суп-с-грибами-20"));
+        assert_eq!(clean_name("Клип.mp4", Some("mp4")), "Клип");
     }
 
     #[test]

@@ -372,7 +372,8 @@ fn output_ext(info: &VideoInfo, kind: DownloadKind, video: Option<&str>) -> Opti
 
 async fn fetch(tools: &ToolPaths, url: &str) -> Result<VideoInfo> {
     let spinner = spinner("Fetching video info…");
-    let result = ytdlp::fetch_info(tools, url).await;
+    // yt-dlp makes one attempt on the page: read it again after a drop.
+    let result = ytdlp::fetch_info_retrying(tools, url, |note| spinner.println(note)).await;
     spinner.finish_and_clear();
     result.map_err(|error| mark_sign_in(url, error))
 }

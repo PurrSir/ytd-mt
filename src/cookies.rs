@@ -55,7 +55,10 @@ impl CookieSource {
     pub fn args(&self) -> Vec<OsString> {
         match self {
             CookieSource::Browser { browser } => {
-                vec!["--cookies-from-browser".into(), browser.into()]
+                vec![
+                    "--cookies-from-browser".into(),
+                    browser_spec(browser).into(),
+                ]
             }
             CookieSource::File { path } => vec!["--cookies".into(), path.clone().into_os_string()],
         }
@@ -120,6 +123,28 @@ pub fn browser_label(key: &str) -> &str {
 
 pub fn is_browser(key: &str) -> bool {
     BROWSERS.iter().any(|b| b.key == key)
+}
+
+/// What follows `--cookies-from-browser` for a browser: its yt-dlp name, and
+/// after a `:` the folder of its profiles when yt-dlp would not find that
+/// itself. yt-dlp looks in each browser's usual folder (for Firefox also in
+/// its snap and flatpak ones), and the snap keeps Chromium's elsewhere.
+fn browser_spec(key: &str) -> String {
+    spec_from(key, &profile_dirs(key))
+}
+
+fn spec_from(key: &str, candidates: &[PathBuf]) -> String {
+    let mut candidates = candidates.iter();
+    let Some(usual) = candidates.next() else {
+        return key.to_string();
+    };
+    if key == "firefox" || usual.is_dir() {
+        return key.to_string();
+    }
+    match candidates.find(|dir| dir.is_dir()) {
+        Some(elsewhere) => format!("{key}:{}", elsewhere.display()),
+        None => key.to_string(),
+    }
 }
 
 /// Profile folders where each browser keeps its cookies, for this OS.
@@ -299,6 +324,32 @@ mod tests {
         };
         assert_eq!(file.args()[0], "--cookies");
         assert_eq!(file.label(), "cookies file (c.txt)");
+    }
+
+    #[test]
+    fn a_snap_browser_is_pointed_out_to_yt_dlp() {
+        let home = tempfile::tempdir().unwrap();
+        let usual = home.path().join(".config/chromium");
+        let snap = home.path().join("snap/chromium/common/chromium");
+        std::fs::create_dir_all(&snap).unwrap();
+        // Nothing where yt-dlp looks: it is told where the snap keeps them.
+        assert_eq!(
+            spec_from("chromium", &[usual.clone(), snap.clone()]),
+            format!("chromium:{}", snap.display())
+        );
+        // In the usual folder too, yt-dlp finds that by itself.
+        std::fs::create_dir_all(&usual).unwrap();
+        assert_eq!(
+            spec_from("chromium", &[usual.clone(), snap.clone()]),
+            "chromium"
+        );
+        // Not installed at all: the name alone, and yt-dlp says it is missing.
+        assert_eq!(
+            spec_from("chromium", &[usual.clone(), home.path().join("x")]),
+            "chromium"
+        );
+        // yt-dlp looks in Firefox's snap and flatpak folders itself.
+        assert_eq!(spec_from("firefox", &[usual, snap]), "firefox");
     }
 
     #[test]

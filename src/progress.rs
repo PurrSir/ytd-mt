@@ -15,6 +15,8 @@ use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 
 pub const QUEUED: &str = "queued";
 pub const STARTING: &str = "starting";
+/// Waiting to run yt-dlp again after the connection dropped.
+pub const RETRYING: &str = "retrying";
 pub const DOWNLOADING: &str = "downloading";
 pub const MERGING: &str = "merging";
 pub const CONVERTING: &str = "converting";
@@ -31,7 +33,7 @@ pub const FAILED: &str = "failed";
 pub fn is_indeterminate(status: &str) -> bool {
     matches!(
         status,
-        QUEUED | STARTING | MERGING | CONVERTING | EMBEDDING | EXTRACTING | VERIFYING
+        QUEUED | STARTING | RETRYING | MERGING | CONVERTING | EMBEDDING | EXTRACTING | VERIFYING
     )
 }
 
@@ -97,6 +99,9 @@ pub struct JobSnapshot {
     output: Mutex<Option<PathBuf>>,
     /// Said next to a finished job ("saved without cover").
     note: Mutex<Option<String>>,
+    /// What the job is doing this moment, beyond its status: why yt-dlp is
+    /// about to run again. Shown while it waits, never saved.
+    detail: Mutex<Option<String>>,
 }
 
 impl Default for JobSnapshot {
@@ -117,6 +122,7 @@ impl Default for JobSnapshot {
             error: Mutex::new(None),
             output: Mutex::new(None),
             note: Mutex::new(None),
+            detail: Mutex::new(None),
         }
     }
 }
@@ -152,6 +158,14 @@ impl JobSnapshot {
 
     pub fn set_note(&self, note: Option<String>) {
         *lock(&self.note) = note;
+    }
+
+    pub fn detail(&self) -> Option<String> {
+        lock(&self.detail).clone()
+    }
+
+    pub fn set_detail(&self, detail: Option<String>) {
+        *lock(&self.detail) = detail;
     }
 
     pub fn set_output(&self, path: Option<PathBuf>) {
@@ -432,6 +446,20 @@ impl ProgressHandle {
         }
     }
 
+    /// Why the engine waits before it tries again: shown with the job
+    /// meanwhile, and printed by the CLI.
+    pub fn set_detail(&self, detail: Option<&str>) {
+        match self {
+            Self::Cli(bar, _) => {
+                if let Some(detail) = detail {
+                    bar.println(detail);
+                }
+            }
+            Self::Gui(snapshot) => snapshot.set_detail(detail.map(str::to_string)),
+            Self::Hidden => {}
+        }
+    }
+
     /// A remark on how the job ended, shown with the finished job.
     pub fn set_note(&self, note: &str) {
         match self {
@@ -588,6 +616,20 @@ mod tests {
             "estimate grew: hold the bar"
         );
         assert!((snap.steady_fraction(0.6) - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn retrying_waits_with_a_sliding_bar_and_says_why() {
+        assert!(is_indeterminate(RETRYING));
+        let snap = std::sync::Arc::new(JobSnapshot::default());
+        let handle = ProgressHandle::gui(std::sync::Arc::clone(&snap));
+        handle.set_detail(Some("connection reset; trying again in 5 s"));
+        assert_eq!(
+            snap.detail().as_deref(),
+            Some("connection reset; trying again in 5 s")
+        );
+        handle.set_detail(None);
+        assert!(snap.detail().is_none());
     }
 
     #[test]
