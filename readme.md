@@ -2,6 +2,102 @@
 
 Desktop video downloader with a GUI and a CLI, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org). Paste a link, see a preview, pick what you want, and follow the download queue.
 
+> [!NOTE]
+> **This is a fork of [danted4/ytd](https://github.com/danted4/ytd).** The original program is there. This page first tells what the fork adds and how to get it, then keeps the original readme, with the fork's additions written into it.
+
+## What this fork adds
+
+### Each stream over several connections
+
+In this build (named `-mt`) every https stream is fetched by [aria2c](https://github.com/abcfy2/aria2-static-build) over as many connections as settings → downloads → **connections per download** allows (1 to 16, 4 unless changed; 1 is yt-dlp's own downloader; on the CLI `--connections N`). Each request is about 4 MiB, so that a connection which drops or slows down holds up only its own piece while the others go on, and a later run continues from the pieces already there. aria2c is installed beside the other tools on first use. Measured on a link that cut every connection after 6 MiB: four connections finished a 64 MiB file in 9 s, where yt-dlp's own downloader needed 147 s. On a clean link it is no faster. A trim is not split, and nothing on macOS is (there is no aria2c build for it).
+
+The queue's row says what the connections do:
+
+- a map of the file's pieces, lit where they are in;
+- how many connections are at work out of those allowed (`4 connections`, or `1 of 4 connections` when the server gave fewer);
+- the speed of each connection;
+- how many had to be opened again after a break (`no reconnects` when none).
+
+The speed and the time left are measured over the last twenty seconds of the whole job, both streams of a merge counted. A connection that stays open and brings nothing is noticed: after 30 s without a byte the download is started again from the pieces already there.
+
+### A download that survives a bad link
+
+- yt-dlp reconnects a dropped stream up to 20 times, sleeping 1 to 10 s between tries (`reconnecting (3/20): connection reset`). When it gives up anyway, ytd runs it again from the partial files (**retrying**, with the reason and when the next try comes). Only seven tries in a row without a byte fail the job.
+- A video's page is read again after a drop (2, 4 and 8 s) instead of failing at once.
+- A video that comes in fragments is never saved with one missing.
+- **pause** and **stop** work while it waits, and the CLI does the same.
+
+### The language of the sound
+
+A video can offer its sound in several languages, and nothing told which was which. Now every stream with sound ends with its language (`130 kbps · m4a · mp4a · German · 8.96 MB`) in the choices, in the prompts and in `ytd formats`; the card says what the sound comes in (`audio: American English (original) · French · German · …`); where a video is dubbed, its own track comes first; the queue's row says it too (`MP3 · English`). The track picked is asked for by its language when the download starts, because yt-dlp numbers the tracks of such a video anew each time it reads the page.
+
+```text
+$ ytd-mt formats https://www.youtube.com/watch?v=0e3GPea1Tyg
+$456,000 Squid Game In Real Life!
+audio: American English (original) · Russian · Indonesian · Portuguese · Marathi · Polish · Hindi · Italian · Arabic · Thai · Vietnamese · …
+id           type   details
+249-drc      audio  49 kbps · webm · opus · American English (original) · stable volume · 9.07 MB
+249-0        audio  50 kbps · webm · opus · French · 9.16 MB
+249-1        audio  50 kbps · webm · opus · German · 9.17 MB
+249-2        audio  50 kbps · webm · opus · Japanese · 9.19 MB
+249-3        audio  50 kbps · webm · opus · Simplified Chinese · 9.23 MB
+…
+```
+
+![The card's audio choice, open: six streams of the film, each ending with its language](docs/audio-mt.png)
+
+### Smaller things
+
+- File names keep the letters of every language.
+- Chromium installed as a snap (Ubuntu's) works as a YouTube sign-in.
+- The readme says how to run the GUI on an older Linux distribution.
+
+## Getting this fork
+
+There are no release files: build it from source (Rust 1.85 or newer; on Linux the GUI needs GTK 3, see [Build from source](#build-from-source)):
+
+```bash
+git clone --branch multi-thread https://github.com/PurrSir/ytd.git
+cd ytd
+cargo build --release --locked --bin ytd-mt
+cargo build --release --locked --features gui --bin ytd-gui-mt
+```
+
+The programs are `target/release/ytd-mt` and `target/release/ytd-gui-mt`. They never update themselves (an update would replace them with the ordinary ytd), and they share the ordinary ytd's settings, cookies and queue, so don't run both at once. Below, read `ytd` as `ytd-mt` and `ytd-gui` as `ytd-gui-mt`.
+
+The fork's branches: `multi-thread` is this build; `fixes` is the original program, under its own names, with what is told under [A download that survives a bad link](#a-download-that-survives-a-bad-link) and [Smaller things](#smaller-things); `main` follows the original.
+
+**ytd-gui-mt**
+
+![ytd-gui-mt in the amber theme: the preview of Big Buck Bunny with its video and audio choices, each stream ending with its language, and a queue where the film's video is fetched over four connections above two finished rows](docs/gui-mt.png)
+
+<table>
+   <tr>
+   <th>
+      a stream over four connections (queue, amber theme)
+   </th>
+   </tr>
+   <tr>
+   <td>
+      <img src="docs/queue-mt.png" alt="Three queue rows: the film's video downloading, with the map of its pieces, four connection speeds, 4 connections and no reconnects, above its finished sound track and another finished video">
+   </td>
+   </tr>
+   <tr>
+   <th>
+      settings (amber theme)
+   </th>
+   </tr>
+   <tr>
+   <td>
+      <img src="docs/settings-mt.png" alt="The settings page's downloads tab with downloads at once, connections per download and the cover switch">
+   </td>
+   </tr>
+</table>
+
+Screenshots use Blender Studio's open movies (Creative Commons).
+
+## The original readme
+
 | Platform&nbsp;/&nbsp;system | How to get it | Notes |
 |---|---|---|
 | <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [Release](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (GUI), `ytd-x86_64-pc-windows-msvc.exe` (CLI) | Windows 10/11, x64 |
@@ -245,8 +341,8 @@ On a link that keeps dropping, a download is run again from its partial files, a
 Needs Rust 1.85 or newer.
 
 ```bash
-cargo run                                  # CLI
-cargo run --features gui --bin ytd-gui     # GUI
+cargo run                                  # CLI (ytd-mt on this branch)
+cargo run --features gui --bin ytd-gui-mt  # GUI
 cargo test --all-features
 ```
 
