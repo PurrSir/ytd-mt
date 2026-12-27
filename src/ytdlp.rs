@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -11,6 +12,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::aria2::{self, Ended, Endpoint};
+use crate::meter::{Meter, Report};
 use crate::progress::{
     format_eta, DownloadPaused, DownloadStopped, ProgressHandle, CONVERTING, DOWNLOADING,
     EMBEDDING, MERGING, RETRYING, STARTING,
@@ -48,6 +51,16 @@ pub struct Format {
     pub filesize_approx: Option<u64>,
     #[serde(default)]
     pub format_note: Option<String>,
+    /// The language of the stream's sound, when the site says: `en`, `pt-BR`,
+    /// or `en.desc` for a track describing what is seen. A stream without
+    /// sound has none.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// How much yt-dlp prefers this stream's language (higher comes first):
+    /// YouTube gives its original track 10, the one played by default 5,
+    /// another language -1 and a descriptive track -10.
+    #[serde(default)]
+    pub language_preference: Option<i32>,
 }
 
 fn real_codec(codec: &Option<String>) -> bool {
@@ -77,7 +90,35 @@ impl Format {
             .to_string()
     }
 
-    /// `1080p60 · mp4 · avc1 · 120.3 MB` / `129 kbps · m4a · mp4a`.
+    /// The stream's sound track as yt-dlp tells of it: `English`,
+    /// `German (dubbed)`, `English (original)`. `None` without sound, or when
+    /// nothing says which language it is in.
+    pub fn track(&self) -> Option<String> {
+        if !self.has_audio() {
+            return None;
+        }
+        let mut track = crate::langs::name(self.language.as_deref()?.trim());
+        if track.is_empty() {
+            return None;
+        }
+        // YouTube names a dubbed track so in its note.
+        let note = self.format_note.as_deref().unwrap_or("").to_lowercase();
+        let mut hints = Vec::new();
+        if note.contains("original") {
+            hints.push("original");
+        }
+        if note.contains("auto-dubbed") {
+            hints.push("auto-dubbed");
+        } else if note.contains("dubbed") {
+            hints.push("dubbed");
+        }
+        if !hints.is_empty() {
+            track = format!("{track} ({})", hints.join(", "));
+        }
+        Some(track)
+    }
+
+    /// `1080p60 · mp4 · avc1 · 120.3 MB` / `129 kbps · m4a · mp4a · English · 2.86 MB`.
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
         if self.has_video() {
@@ -98,6 +139,9 @@ impl Format {
         }
         if self.has_audio() && !self.has_video() {
             parts.push(Self::short_codec(&self.acodec));
+        }
+        if let Some(track) = self.track() {
+            parts.push(track);
         }
         if self.format_id.ends_with("-drc") {
             parts.push("stable volume".to_string());
@@ -126,6 +170,9 @@ pub struct VideoInfo {
     pub thumbnails: Vec<Thumbnail>,
     #[serde(default)]
     pub webpage_url: Option<String>,
+    /// The language of the video itself, when the site says.
+    #[serde(default)]
+    pub language: Option<String>,
     #[serde(default)]
     pub formats: Vec<Format>,
 }
@@ -157,7 +204,10 @@ impl VideoInfo {
         list
     }
 
-    /// Audio streams to offer, best first. A merge offers only m4a.
+    /// Audio streams to offer, best first: the language yt-dlp prefers
+    /// first (a video's own track before dubbed ones), then regular tracks
+    /// before "stable volume" (DRC) ones, then by bitrate. A merge offers
+    /// only m4a.
     pub fn audio_choices(&self, kind: DownloadKind) -> Vec<&Format> {
         let mut list: Vec<&Format> = self
             .formats
@@ -169,9 +219,9 @@ impl VideoInfo {
             })
             .collect();
         list.sort_by(|a, b| {
-            // Regular tracks before "stable volume" (DRC) ones, then by bitrate.
             let key = |f: &Format| {
                 (
+                    f.language_preference.unwrap_or(0),
                     !f.format_id.ends_with("-drc"),
                     (f.abr.or(f.tbr).unwrap_or(0.0) * 10.0) as u64,
                 )
@@ -183,6 +233,58 @@ impl VideoInfo {
 
     pub fn format(&self, id: &str) -> Option<&Format> {
         self.formats.iter().find(|f| f.format_id == id)
+    }
+
+    /// The sound tracks the video offers, named as [`Format::track`] does
+    /// (`English (original)`, `German (dubbed)`), each once, best first as
+    /// the audio choice lists them, then those of streams with picture.
+    /// Empty when nothing says.
+    pub fn sound_tracks(&self) -> Vec<String> {
+        let mut streams = self.audio_choices(DownloadKind::Audio);
+        streams.extend(self.formats.iter().filter(|format| format.has_video()));
+        let mut tracks = Vec::new();
+        for format in streams {
+            if let Some(track) = format.track() {
+                if !tracks.contains(&track) {
+                    tracks.push(track);
+                }
+            }
+        }
+        tracks
+    }
+
+    /// The video's own language, named, when the site says.
+    pub fn language_name(&self) -> Option<String> {
+        let name = crate::langs::name(self.language.as_deref()?.trim());
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The language of the sound a download of `kind` with these streams
+    /// has, as a code (`en`, `pt-BR`): the sound stream's own, else the
+    /// video's. Without `audio`, what yt-dlp would take as the best sound
+    /// stream stands in. `None` when there is no sound, or nothing says.
+    pub fn sound_language(
+        &self,
+        kind: DownloadKind,
+        video: Option<&str>,
+        audio: Option<&str>,
+    ) -> Option<String> {
+        let stream = match (kind.needs_audio(), audio, video) {
+            (true, Some(id), _) => self.format(id),
+            (true, None, _) => self.audio_choices(kind).first().copied(),
+            (false, _, Some(id)) => self.format(id),
+            (false, _, None) => None,
+        }?;
+        if !stream.has_audio() {
+            return None;
+        }
+        let said = |code: &Option<String>| {
+            code.as_deref()
+                .map(str::trim)
+                .filter(|code| !code.is_empty())
+                .map(str::to_string)
+        };
+        said(&stream.language).or_else(|| said(&self.language))
     }
 
     /// A JPEG thumbnail around 480 px wide (decoders for it are small and
@@ -392,13 +494,16 @@ enum Line {
         speed: Option<f64>,
         eta: Option<u64>,
         format: String,
+        /// yt-dlp's own line, exact (`[ytd]`); aria2c's summary is rounded.
+        exact: bool,
     },
     Postprocess {
         started: bool,
         name: String,
     },
-    /// `before_dl`: extraction is over and the transfer begins.
-    Start,
+    /// `before_dl`: extraction is over and the transfer of the named
+    /// format begins.
+    Start(String),
     /// yt-dlp lost the stream and reconnects: `[download] Got error: …`.
     Retry {
         /// `3/20`: the try, out of those allowed.
@@ -420,8 +525,8 @@ fn parse_line(line: &str) -> Line {
     if let Some(rest) = line.strip_prefix("[ytd-file] ") {
         return Line::File(PathBuf::from(rest.trim()));
     }
-    if line.starts_with("[ytd-start]") {
-        return Line::Start;
+    if let Some(format) = line.strip_prefix("[ytd-start]") {
+        return Line::Start(format.trim().to_string());
     }
     // "[download] Got error: (… Connection reset by peer'…). Retrying (3/20)..."
     if let Some(rest) = line.strip_prefix("[download] Got error:") {
@@ -451,9 +556,79 @@ fn parse_line(line: &str) -> Line {
             speed: num::<f64>(get(3)),
             eta: num::<f64>(get(4)).map(|v| v as u64),
             format: get(5).unwrap_or("").to_string(),
+            exact: true,
         };
     }
+    // aria2c's summary once a second:
+    // "[#c16313 2.2MiB/47MiB(4%) CN:4 DL:2.2MiB ETA:19s]". It is a progress
+    // line of the stream it names (a merge runs aria2c for video, then for
+    // audio), in sizes aria2c rounds. While its interface answers, the exact
+    // counts come from there instead.
+    if let Some(rest) = line.strip_prefix("[#") {
+        if let Some(progress) = aria2_progress(rest) {
+            return progress;
+        }
+    }
     Line::Other
+}
+
+/// aria2c's summary line without its `[#`: `<id> <downloaded>/<total>(<n>%) CN:<n> DL:<speed> [ETA:<time>]`.
+fn aria2_progress(rest: &str) -> Option<Line> {
+    let tokens: Vec<&str> = rest
+        .split_whitespace()
+        .map(|token| token.trim_end_matches(']'))
+        .collect();
+    let (done, total) = tokens.get(1)?.split_once('/')?;
+    let total = total.split_once('(').map_or(total, |(before, _)| before);
+    let field = |prefix: &str| tokens.iter().find_map(|token| token.strip_prefix(prefix));
+    Some(Line::Progress {
+        downloaded: aria2_size(done)?,
+        total: aria2_size(total).filter(|total| *total > 0),
+        estimated: false,
+        speed: field("DL:").and_then(aria2_size).map(|bytes| bytes as f64),
+        eta: field("ETA:").and_then(aria2_eta),
+        format: tokens[0].to_string(),
+        exact: false,
+    })
+}
+
+/// A size or speed as aria2c prints it: `0B`, `1.0KiB`, `2.2MiB`, `1.5GiB`.
+fn aria2_size(text: &str) -> Option<u64> {
+    let at = text
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(at);
+    let factor = match unit {
+        "" | "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((number.parse::<f64>().ok()? * factor) as u64)
+}
+
+/// Time left as aria2c prints it: `19s`, `1m2s`, `1h2m3s`.
+fn aria2_eta(text: &str) -> Option<u64> {
+    let mut seconds = 0.0;
+    let mut number = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            number.push(ch);
+            continue;
+        }
+        seconds += number.parse::<f64>().ok()?
+            * match ch {
+                's' => 1.0,
+                'm' => 60.0,
+                'h' => 3600.0,
+                'd' => 86400.0,
+                _ => return None,
+            };
+        number.clear();
+    }
+    number.is_empty().then_some(seconds as u64)
 }
 
 /// The status a line moves a download to. The job stays `starting` (a
@@ -462,11 +637,11 @@ fn parse_line(line: &str) -> Line {
 /// a progress line, whichever comes first.
 fn status_for(line: &Line, started: bool) -> Option<&'static str> {
     match line {
-        Line::Start | Line::Progress { .. } if !started => Some(DOWNLOADING),
+        Line::Start(_) | Line::Progress { .. } if !started => Some(DOWNLOADING),
         Line::Postprocess {
             started: true,
             name,
-        } => match name.as_str() {
+        } if !runs_before_transfer(name) => match name.as_str() {
             "Merger" => Some(MERGING),
             "ExtractAudio" | "VideoConvertor" | "VideoRemuxer" => Some(CONVERTING),
             name if is_embed_step(name) => Some(EMBEDDING),
@@ -474,6 +649,13 @@ fn status_for(line: &Line, started: bool) -> Option<&'static str> {
         },
         _ => None,
     }
+}
+
+/// A postprocessor yt-dlp runs after the stream was announced and before the
+/// transfer begins: the cover's conversion (`--convert-thumbnails`). It is
+/// no sign that the download is over.
+fn runs_before_transfer(name: &str) -> bool {
+    name == "ThumbnailsConvertor"
 }
 
 /// The steps that write the cover and tags into the finished file, as yt-dlp
@@ -532,7 +714,7 @@ pub const SAVED_BARE: &str = "saved without cover, tags or chapters";
 
 /// What yt-dlp prints when the connection, not the video, is the problem,
 /// each sign with the few words the queue says for it.
-const CONNECTION_SIGNS: [(&str, &str); 27] = [
+const CONNECTION_SIGNS: [(&str, &str); 30] = [
     ("Connection reset by peer", "connection reset"),
     ("ConnectionResetError", "connection reset"),
     ("Connection refused", "connection refused"),
@@ -542,6 +724,10 @@ const CONNECTION_SIGNS: [(&str, &str); 27] = [
     ("Remote end closed connection", "connection closed early"),
     ("Server disconnected", "connection closed early"),
     ("Empty reply from server", "empty reply from the server"),
+    // aria2c's words.
+    ("Got EOF from the server", "connection closed early"),
+    ("Timeout.", "timed out"),
+    ("Failed to receive data", "connection dropped"),
     ("bytes read,", "incomplete read"),
     ("IncompleteRead", "incomplete read"),
     ("ProtocolError", "protocol error"),
@@ -638,49 +824,53 @@ fn failed(stderr: &str) -> anyhow::Error {
     }
 }
 
-/// Byte counts per stream (a merge downloads video, then audio).
-#[derive(Default)]
-struct Totals {
-    /// format id -> (downloaded, total, total is an estimate)
-    streams: BTreeMap<String, (u64, u64, bool)>,
+/// [`failed`], with what aria2c printed when yt-dlp ran it: yt-dlp only says
+/// that aria2c exited, aria2c says why. A stream that was coming and then
+/// stopped is a dropped connection whatever aria2c calls it ("Got EOF from
+/// the server", "Failed to receive data, cause: protocol error"): the pieces
+/// it had stay, and a later run goes on from them. So is a link whose error
+/// is known before a byte arrived; anything else fails at once.
+fn failed_with(stderr: &str, aria2: &str, got_bytes: bool) -> anyhow::Error {
+    if let Some(reason) = aria2_reason(aria2) {
+        let error = anyhow::anyhow!("{reason}");
+        if got_bytes || is_connection_error(&reason) {
+            return error.context(ConnectionDropped);
+        }
+        return error;
+    }
+    failed(stderr)
 }
 
-impl Totals {
-    fn update(&mut self, format: String, downloaded: u64, total: Option<u64>, estimated: bool) {
-        let entry = self.streams.entry(format).or_default();
-        entry.0 = downloaded;
-        if let Some(total) = total {
-            entry.1 = total;
-            entry.2 = estimated;
-        }
-    }
-
-    fn downloaded(&self) -> u64 {
-        self.streams.values().map(|(d, _, _)| d).sum()
-    }
-
-    fn total(&self, expected: u64) -> u64 {
-        let known: u64 = self.streams.values().map(|(_, t, _)| t).sum();
-        known.max(expected)
-    }
-
-    fn estimated(&self) -> bool {
-        self.streams.values().any(|(_, _, estimated)| *estimated)
-    }
+/// The last exception aria2c reported, in its words:
+/// `Exception: [DownloadCommand.cc:234] errorCode=1 Got EOF from the server.`
+fn aria2_reason(aria2: &str) -> Option<String> {
+    aria2.lines().rev().find_map(|line| {
+        let (_, text) = line.split_once("Exception: ")?;
+        let reason = text
+            .split_once("errorCode=")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .map_or(text, |(_, reason)| reason);
+        Some(reason.trim().to_string())
+    })
 }
 
 /// How much shorter than the video a trimmed file's audio may be before it
 /// counts as cut off (encoders pad the two streams by a few frames).
 const SHORT_AUDIO_SLACK: f64 = 1.0;
 
-/// Bytes gained after a drop before the stream counts as back.
-const RESUMED_BYTES: u64 = 512 * 1024;
-
 /// Seconds to wait before yt-dlp runs again after it gave up on a dropped
 /// connection, one per try. A run that brought more bytes starts the list
 /// over, so a link that drops every few minutes still gets there; when the
 /// tries run out without a byte gained, the job fails.
 pub const RETRY_WAITS: [u64; 6] = [5, 10, 20, 40, 60, 60];
+
+/// How long a stream may bring nothing at all before it is started again.
+/// A connection can stay open and stay silent: aria2c, which fetches a
+/// split stream, has no timeout for that (yt-dlp's own downloader has), and
+/// nothing would ever say so. One to YouTube did for minutes on end, the
+/// row showing 0 B/s. Only a split stream is watched, where the exact count
+/// comes from aria2c's interface.
+pub const SILENT: Duration = Duration::from_secs(30);
 
 /// Run one download and return the final file. Pause and stop kill yt-dlp
 /// and come back as [`DownloadPaused`] / [`DownloadStopped`]; a later run
@@ -708,7 +898,8 @@ pub async fn download(
     progress: &ProgressHandle,
 ) -> Result<PathBuf> {
     let mut dropped = None;
-    let file = download_retrying(tools, request, progress, &RETRY_WAITS, &mut dropped).await?;
+    let file =
+        download_retrying(tools, request, progress, &RETRY_WAITS, SILENT, &mut dropped).await?;
     // Only once the file is final: a trim check can still reject it.
     if let Some(dropped) = dropped {
         progress.set_note(dropped.note());
@@ -716,15 +907,18 @@ pub async fn download(
     Ok(file)
 }
 
-/// [`download`] with the waits as given (tests pass short ones).
+/// [`download`] with the waits and the silent limit as given (tests pass
+/// short ones).
+#[allow(clippy::too_many_arguments)]
 async fn download_retrying(
     tools: &ToolPaths,
     request: &DownloadRequest,
     progress: &ProgressHandle,
     waits: &[u64],
+    silent: Duration,
     dropped: &mut Option<Dropped>,
 ) -> Result<PathBuf> {
-    let result = download_runs(tools, request, progress, waits, dropped).await;
+    let result = download_runs(tools, request, progress, waits, silent, dropped).await;
     // Stopped between two runs, while it waited: yt-dlp was not there to
     // remove the partial files itself. (A run that was stopped did.)
     if result
@@ -745,6 +939,7 @@ async fn download_runs(
     request: &DownloadRequest,
     progress: &ProgressHandle,
     waits: &[u64],
+    silent: Duration,
     dropped: &mut Option<Dropped>,
 ) -> Result<PathBuf> {
     let mut pending = waits.iter().copied();
@@ -753,7 +948,7 @@ async fn download_runs(
     let mut had = partial_bytes(&request.partial_dir()).await;
     loop {
         tries += 1;
-        let error = match download_checked(tools, request, progress, dropped).await {
+        let error = match download_checked(tools, request, progress, dropped, silent).await {
             Ok(file) => return Ok(file),
             Err(error) => error,
         };
@@ -803,6 +998,7 @@ async fn download_checked(
     request: &DownloadRequest,
     progress: &ProgressHandle,
     dropped: &mut Option<Dropped>,
+    silent: Duration,
 ) -> Result<PathBuf> {
     let mut request = request.clone();
     let request = &mut request;
@@ -817,7 +1013,7 @@ async fn download_checked(
             progress.set_length(0);
         }
         let file = loop {
-            match download_once(tools, request, progress, cover).await {
+            match download_once(tools, request, progress, cover, silent).await {
                 Ok(file) => break file,
                 // Run again without what failed. When the media is already
                 // complete in the job's folder yt-dlp prints no progress, so
@@ -1010,12 +1206,15 @@ fn clock_seconds(value: &str) -> Option<f64> {
     seconds.is_finite().then_some(seconds)
 }
 
-/// One yt-dlp run: the final file.
+/// One yt-dlp run: the final file. A split stream that brings nothing for
+/// `silent` (see [`SILENT`]) is ended here and counts as a dropped
+/// connection, so the run starts again from the pieces already there.
 async fn download_once(
     tools: &ToolPaths,
     request: &DownloadRequest,
     progress: &ProgressHandle,
     cover: bool,
+    silent: Duration,
 ) -> Result<PathBuf> {
     if tokio::fs::metadata(&request.dir)
         .await
@@ -1029,7 +1228,15 @@ async fn download_once(
     tokio::fs::create_dir_all(&request.dir)
         .await
         .with_context(|| format!("failed to create {}", request.dir.display()))?;
-    let mut child = command(tools, request.ytdlp_args_with(tools, cover))
+    // A stream split over connections: aria2c's interface tells the exact
+    // counts, the pieces and each connection's speed, and aria2c then waits
+    // for ytd to end it. Without an endpoint (no free port), it runs as
+    // before, on its printed summaries alone.
+    let rpc = tools
+        .split()
+        .filter(|_| !request.trim().is_set())
+        .and_then(|_| Endpoint::new().ok());
+    let mut child = command(tools, request.ytdlp_args_for(tools, cover, rpc.as_ref()))
         .spawn()
         .with_context(|| format!("failed to run {}", tools.ytdlp.display()))?;
     let stdout = child.stdout.take().context("no stdout")?;
@@ -1040,6 +1247,21 @@ async fn download_once(
     } else {
         request.expected_size
     };
+    let meter = Arc::new(Meter::new(expected));
+    // Whether the stream's exact counts come from aria2c's interface.
+    let watched = rpc.is_some();
+    if watched {
+        // What the row compares the connections at work with.
+        progress.set_max_connections(u32::from(tools.connections));
+    }
+    // Dropped with the download, however it ends.
+    let _watch = rpc.map(|endpoint| {
+        Watch(tokio::spawn(watch_aria2(
+            endpoint,
+            Arc::clone(&meter),
+            progress.clone(),
+        )))
+    });
     if expected > 0 {
         progress.set_length(expected);
     }
@@ -1056,9 +1278,12 @@ async fn download_once(
     let mut stderr = String::new();
     let mut started = false;
     let mut last_step: Option<String> = None;
-    let mut totals = Totals::default();
-    // Where the stream stalled, at the last `Line::Retry`.
-    let mut stalled_at: Option<u64> = None;
+    // A stream is being fetched (it was announced, and no file or step of
+    // the download's end has come of it): the time to watch its bytes.
+    let mut transferring = false;
+    let mut started_at = Instant::now();
+    // What aria2c said at the end, if yt-dlp ran it and it failed.
+    let mut aria2 = String::new();
     let mut file: Option<PathBuf> = None;
     let mut ticker = tokio::time::interval(Duration::from_millis(150));
     while out_open || err_reader.is_some() {
@@ -1115,6 +1340,26 @@ async fn download_once(
                     }
                     bail!(DownloadPaused);
                 }
+                // A connection that stays open and brings nothing (see
+                // `SILENT`): from the stream's start, or from the last byte,
+                // whichever is later.
+                if transferring && watched {
+                    let from = meter
+                        .last_moved()
+                        .filter(|moved| *moved > started_at)
+                        .unwrap_or(started_at);
+                    if from.elapsed() >= silent {
+                        kill_tree(&mut child).await;
+                        drop(out_lines);
+                        drop(err_reader);
+                        let seconds = silent.as_secs();
+                        bail!(anyhow::anyhow!(
+                            "the connection brought nothing for {seconds} second{}",
+                            if seconds == 1 { "" } else { "s" }
+                        )
+                        .context(ConnectionDropped));
+                    }
+                }
                 continue;
             }
         };
@@ -1129,28 +1374,37 @@ async fn download_once(
                 total,
                 estimated,
                 speed,
-                eta,
+                eta: _,
                 format,
+                exact,
             } => {
-                totals.update(format, downloaded, total, estimated);
-                progress.set_estimated(totals.estimated());
-                progress.set_length(totals.total(expected));
-                progress.set_position(totals.downloaded());
+                meter.sample(if exact {
+                    Report::Line {
+                        format: &format,
+                        downloaded,
+                        total,
+                        estimated,
+                    }
+                } else {
+                    Report::Summary {
+                        gid: &format,
+                        downloaded,
+                        total,
+                    }
+                });
+                meter.reported(speed);
+                meter.publish(progress);
                 // Right after a drop the stream has not picked up yet: each
-                // new try starts from the same bytes at the old average
-                // speed. Wait for real data before calling it back.
-                let resumed = stalled_at
-                    .is_none_or(|at| totals.downloaded().saturating_sub(at) >= RESUMED_BYTES);
-                if resumed {
-                    stalled_at = None;
+                // new try starts from the same bytes. What the retry said
+                // stays until real data moves (`Meter::is_stalled`).
+                if !meter.is_stalled() {
                     progress.set_detail(None);
-                    progress.set_rate(speed, eta);
                 }
             }
             // Said under the frozen bar, or a wait of minutes looks like a hang.
             Line::Retry { attempt, reason } => {
-                stalled_at = Some(totals.downloaded());
-                progress.set_rate(None, None);
+                meter.retry();
+                meter.publish(progress);
                 progress.set_detail(Some(&format!(
                     "reconnecting ({attempt}): {}",
                     short_reason(&reason)
@@ -1158,24 +1412,51 @@ async fn download_once(
             }
             Line::File(path) => {
                 file = Some(path);
+                transferring = false;
                 progress.set_detail(None);
             }
             Line::Postprocess { started, name } => {
-                last_step = started.then_some(name);
                 if started {
+                    // The download is over; a merger or a converter may take
+                    // its time. The cover's conversion is not that: it runs
+                    // before the transfer.
+                    if !runs_before_transfer(&name) {
+                        transferring = false;
+                    }
                     progress.set_detail(None);
                 }
+                last_step = started.then_some(name);
             }
-            Line::Start => {
-                stalled_at = None;
+            Line::Start(format) => {
+                meter.started(&format);
+                transferring = true;
+                started_at = Instant::now();
                 progress.set_detail(None);
             }
-            Line::Other => {}
+            Line::Other => {
+                // A connection broke: aria2c opens another and goes on.
+                if line.contains("Download aborted") {
+                    progress.add_reconnect();
+                }
+                // aria2c reports on stdout, where yt-dlp's errors never are.
+                if ["Exception:", "not complete"]
+                    .iter()
+                    .any(|part| line.contains(part))
+                {
+                    let mut kept: Vec<&str> = aria2.lines().collect();
+                    kept.push(line.trim());
+                    if kept.len() > 6 {
+                        kept.remove(0);
+                    }
+                    aria2 = kept.join("\n");
+                    aria2.push('\n');
+                }
+            }
         }
     }
     let status = child.wait().await.context("yt-dlp did not exit")?;
     if !status.success() {
-        let failure = failed(&stderr);
+        let failure = failed_with(&stderr, &aria2, meter.reading().downloaded > 0);
         if let Some(dropped) = last_step
             .as_deref()
             .and_then(Dropped::after)
@@ -1193,6 +1474,74 @@ async fn download_once(
     let request = request.clone();
     let _ = tokio::task::spawn_blocking(move || remove_partials(&request)).await;
     Ok(file)
+}
+
+/// The task that talks to aria2c's interface while yt-dlp runs.
+struct Watch(tokio::task::JoinHandle<()>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Asks aria2c twice a second what it has, shows it, and ends aria2c once
+/// its download has ended. With its interface on, aria2c waits for that
+/// instead of leaving, and yt-dlp waits for aria2c.
+async fn watch_aria2(endpoint: Endpoint, meter: Arc<Meter>, progress: ProgressHandle) {
+    const STEADY: Duration = Duration::from_millis(500);
+    const NEAR_THE_END: Duration = Duration::from_millis(200);
+    let Ok(client) = aria2::client() else {
+        return;
+    };
+    let mut period = STEADY;
+    loop {
+        tokio::time::sleep(period).await;
+        // Not up yet, or gone: yt-dlp starts aria2c a moment after it starts
+        // itself, and again for every retry and every stream of a merge.
+        let Ok(active) = aria2::active(&client, &endpoint).await else {
+            continue;
+        };
+        let Some(active) = active else {
+            if let Ok(Some(ended)) = aria2::ended(&client, &endpoint).await {
+                if ended == Ended::Complete {
+                    meter.stream_ended();
+                }
+                end_aria2c(&client, &endpoint).await;
+            }
+            continue;
+        };
+        // The last piece: ask more often, so the end is seen at once.
+        let near_the_end = active.completed
+            + active.pieces.as_ref().map_or(0, |map| map.piece_length)
+            >= active.total;
+        period = if near_the_end { NEAR_THE_END } else { STEADY };
+        meter.sample(Report::Rpc {
+            gid: &active.gid,
+            downloaded: active.completed,
+            total: active.total,
+        });
+        meter.reported(Some(active.speed as f64));
+        progress.set_pieces(active.pieces);
+        progress.set_connections(active.connections);
+        if let Ok(speeds) = aria2::connection_speeds(&client, &endpoint, &active.gid).await {
+            progress.set_connection_speeds(speeds);
+        }
+        meter.publish(&progress);
+    }
+}
+
+/// Ends aria2c once its download has ended. By a signal to its process where
+/// `/proc` says which one it is: it leaves at once, with the code its download
+/// earned. Else through its interface, which makes it pause three seconds
+/// first.
+async fn end_aria2c(client: &reqwest::Client, endpoint: &Endpoint) {
+    if let Some(pid) = aria2::find_pid(endpoint) {
+        if aria2::terminate(pid).await {
+            return;
+        }
+    }
+    let _ = aria2::shutdown(client, endpoint).await;
 }
 
 /// A stopped download is abandoned: delete its partial files (a paused one
@@ -1232,11 +1581,59 @@ async fn partial_bytes(dir: &Path) -> u64 {
             if meta.is_dir() {
                 stack.push(entry.path());
             } else {
-                bytes += meta.len();
+                let path = entry.path();
+                // aria2c's partial file is as long as its farthest piece
+                // already written; what is in it, its control file says.
+                let mut control = path.as_os_str().to_os_string();
+                control.push(".aria2");
+                bytes += if path.extension().is_some_and(|ext| ext == "aria2") {
+                    0
+                } else {
+                    aria2_completed(Path::new(&control))
+                        .await
+                        .unwrap_or(meta.len())
+                };
             }
         }
     }
     bytes
+}
+
+/// Bytes of the pieces aria2c has, from the `.aria2` control file beside a
+/// partial file. The file is big-endian: a version (1), an extension, the
+/// length of an info hash (none for HTTP) and the hash, then the piece
+/// length, the total length, the uploaded length, the length of a bitfield
+/// and the bitfield, one bit per piece, the first piece in the first bit.
+async fn aria2_completed(control: &Path) -> Option<u64> {
+    aria2_done(&tokio::fs::read(control).await.ok()?)
+}
+
+fn aria2_done(control: &[u8]) -> Option<u64> {
+    let be = |from: usize, width: usize| -> Option<u64> {
+        let bytes = control.get(from..from + width)?;
+        Some(
+            bytes
+                .iter()
+                .fold(0, |value, byte| (value << 8) | u64::from(*byte)),
+        )
+    };
+    if be(0, 2)? != 1 {
+        return None;
+    }
+    let at = 10 + be(6, 4)? as usize;
+    let piece = be(at, 4)?;
+    let total = be(at + 4, 8)?;
+    let bitfield = control.get(at + 24..at + 24 + be(at + 20, 4)? as usize)?;
+    let mut done = 0;
+    for (index, byte) in bitfield.iter().enumerate() {
+        for bit in 0..8 {
+            if byte & (0x80 >> bit) != 0 {
+                let start = (index * 8 + bit) as u64 * piece;
+                done += piece.min(total.saturating_sub(start));
+            }
+        }
+    }
+    Some(done)
 }
 
 #[cfg(test)]
@@ -1255,6 +1652,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         }
     }
@@ -1377,7 +1775,8 @@ mod tests {
                 estimated: false,
                 speed: Some(512.5),
                 eta: Some(6),
-                format: "137".into()
+                format: "137".into(),
+                exact: true
             }
         );
         // Estimate used when the exact total is unknown.
@@ -1389,7 +1788,8 @@ mod tests {
                 estimated: true,
                 speed: None,
                 eta: None,
-                format: "140".into()
+                format: "140".into(),
+                exact: true
             }
         );
         assert_eq!(
@@ -1406,6 +1806,161 @@ mod tests {
         assert_eq!(parse_line("[youtube] Extracting URL"), Line::Other);
     }
 
+    #[test]
+    fn aria2c_summaries_are_progress_lines() {
+        assert_eq!(
+            parse_line("[#c16313 2.2MiB/47MiB(4%) CN:4 DL:2.2MiB ETA:19s]"),
+            Line::Progress {
+                downloaded: 2306867,
+                total: Some(49283072),
+                estimated: false,
+                speed: Some(2306867.0),
+                eta: Some(19),
+                format: "c16313".into(),
+                exact: false
+            }
+        );
+        // No time left until the speed settles.
+        assert_eq!(
+            parse_line("[#54229b 23MiB/32MiB(74%) CN:4 DL:12MiB]"),
+            Line::Progress {
+                downloaded: 24117248,
+                total: Some(33554432),
+                estimated: false,
+                speed: Some(12582912.0),
+                eta: None,
+                format: "54229b".into(),
+                exact: false
+            }
+        );
+        assert_eq!(
+            parse_line("[#a50f4b 512B/1.0KiB(50%) CN:1 DL:0B ETA:1m2s]"),
+            Line::Progress {
+                downloaded: 512,
+                total: Some(1024),
+                estimated: false,
+                speed: Some(0.0),
+                eta: Some(62),
+                format: "a50f4b".into(),
+                exact: false
+            }
+        );
+        assert_eq!(aria2_eta("1h2m3s"), Some(3723));
+        assert_eq!(aria2_eta("2d"), Some(172800));
+        assert_eq!(aria2_eta("soon"), None);
+        // Anything else in brackets is not a summary.
+        assert_eq!(parse_line("[#x not a summary]"), Line::Other);
+    }
+
+    #[test]
+    fn aria2c_says_why_a_stream_dropped() {
+        let aria2 = "12/27 03:39:53 [ERROR] CUID#7 - Download aborted. URI=http://x/v\n\
+                     Exception: [DownloadCommand.cc:234] errorCode=1 Got EOF from the server.\n\
+                     12/27 03:39:53 [NOTICE] Download GID#214d8c9 not complete: ./v.mp4.part\n\
+                     aria2 will resume download if the transfer is restarted.";
+        let error = failed_with("ERROR: aria2c exited with code 1", aria2, false);
+        assert_eq!(error.root_cause().to_string(), "Got EOF from the server.");
+        assert!(
+            error.downcast_ref::<ConnectionDropped>().is_some(),
+            "a later run goes on from the pieces"
+        );
+        // A stall is a dropped connection too, with only its exception kept.
+        let stall = "Exception: [AbstractCommand.cc:340] errorCode=2 Timeout.";
+        assert!(
+            failed_with("ERROR: aria2c exited with code 1", stall, false)
+                .downcast_ref::<ConnectionDropped>()
+                .is_some()
+        );
+        // A stream that was coming and stopped: whatever aria2c calls it,
+        // the bytes say it was a drop.
+        let stopped = "Exception: [SocketCore.cc:1019] errorCode=9 Some unlisted error.";
+        assert!(
+            failed_with("ERROR: aria2c exited with code 1", stopped, true)
+                .downcast_ref::<ConnectionDropped>()
+                .is_some()
+        );
+        assert!(
+            failed_with("ERROR: aria2c exited with code 1", stopped, false)
+                .downcast_ref::<ConnectionDropped>()
+                .is_none()
+        );
+        // A TLS stream cut from outside.
+        let cut = "Exception: [SocketCore.cc:1019] errorCode=1 Failed to receive data, cause: protocol error.";
+        assert!(failed_with("ERROR: aria2c exited with code 1", cut, false)
+            .downcast_ref::<ConnectionDropped>()
+            .is_some());
+        // The server's own refusal is not.
+        let refused = failed_with(
+            "ERROR: aria2c exited with code 1",
+            "Exception: [Request.cc:100] errorCode=22 HTTP response header was bad or unexpected.",
+            false,
+        );
+        assert_eq!(
+            refused.root_cause().to_string(),
+            "HTTP response header was bad or unexpected."
+        );
+        assert!(refused.downcast_ref::<ConnectionDropped>().is_none());
+        // Nothing from aria2c: yt-dlp's own words.
+        let plain = failed_with("ERROR: [youtube] x: Video unavailable", "", false);
+        assert!(
+            plain.root_cause().to_string().contains("Video unavailable"),
+            "{plain}"
+        );
+    }
+
+    /// An `.aria2` control file: 1 MiB pieces of a `total`-byte file.
+    fn aria2_control(total: u64, bitfield: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&1048576u32.to_be_bytes());
+        bytes.extend_from_slice(&total.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&(bitfield.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(bitfield);
+        bytes
+    }
+
+    #[test]
+    fn aria2c_control_file_counts_its_pieces() {
+        // 32 MiB as a killed download left it: the first three pieces.
+        assert_eq!(
+            aria2_done(&aria2_control(32 << 20, &[0b1110_0000, 0, 0, 0])),
+            Some(3 << 20)
+        );
+        assert_eq!(
+            aria2_done(&aria2_control(32 << 20, &[0xFF; 4])),
+            Some(32 << 20)
+        );
+        // The last piece is a short one.
+        assert_eq!(
+            aria2_done(&aria2_control((2 << 20) + 500_000, &[0b1110_0000])),
+            Some((2 << 20) + 500_000)
+        );
+        assert_eq!(aria2_done(&aria2_control(1024, &[])), Some(0));
+        assert_eq!(aria2_done(&[]), None);
+    }
+
+    /// The partial file is as long as its farthest piece: what is in it is
+    /// in the control file.
+    #[tokio::test]
+    async fn partial_bytes_read_aria2c_control_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("v.mp4.part");
+        std::fs::File::create(&part)
+            .unwrap()
+            .set_len(32 << 20)
+            .unwrap();
+        assert_eq!(partial_bytes(dir.path()).await, 32 << 20);
+        std::fs::write(
+            dir.path().join("v.mp4.part.aria2"),
+            aria2_control(32 << 20, &[0b1110_0000, 0, 0, 0]),
+        )
+        .unwrap();
+        assert_eq!(partial_bytes(dir.path()).await, 3 << 20);
+    }
+
     #[tokio::test]
     async fn a_file_as_the_folder_gets_a_clear_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1416,6 +1971,7 @@ mod tests {
             ffmpeg: dir.path().join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         let request = DownloadRequest {
             url: "https://example.com/v".into(),
@@ -1428,6 +1984,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         };
         let err = download(&tools, &request, &ProgressHandle::Hidden)
@@ -1512,6 +2069,7 @@ mod tests {
             ffmpeg: bin.join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         let request = DownloadRequest {
             url: "https://example.com/v".into(),
@@ -1524,6 +2082,7 @@ mod tests {
             trim_start: Some(18.0),
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         };
         (dir, tools, request)
@@ -1590,6 +2149,7 @@ mod tests {
             ffmpeg: dir.path().join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         let request = DownloadRequest {
             url: "https://example.com/v".into(),
@@ -1602,6 +2162,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         };
         let snapshot = std::sync::Arc::new(crate::progress::JobSnapshot::default());
@@ -1649,6 +2210,7 @@ mod tests {
             ffmpeg: dir.path().join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         let request = DownloadRequest {
             url: "https://example.com/v".into(),
@@ -1661,6 +2223,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: true,
         };
         (dir, tools, request)
@@ -1762,6 +2325,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         };
         let parts = request.partial_dir();
@@ -1789,6 +2353,7 @@ mod tests {
             ffmpeg: dir.path().join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         (dir, tools, request)
     }
@@ -1798,15 +2363,27 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    /// `download_retrying` for a test, with nothing left out yet.
+    /// `download_retrying` for a test, with nothing left out yet and a
+    /// stream that may stay silent for an hour.
     async fn retrying(
         tools: &ToolPaths,
         request: &DownloadRequest,
         progress: &ProgressHandle,
         waits: &[u64],
     ) -> Result<PathBuf> {
+        retrying_with_silence(tools, request, progress, waits, Duration::from_secs(3600)).await
+    }
+
+    /// [`retrying`] with the silent limit as given.
+    async fn retrying_with_silence(
+        tools: &ToolPaths,
+        request: &DownloadRequest,
+        progress: &ProgressHandle,
+        waits: &[u64],
+        silent: Duration,
+    ) -> Result<PathBuf> {
         let mut dropped = None;
-        download_retrying(tools, request, progress, waits, &mut dropped).await
+        download_retrying(tools, request, progress, waits, silent, &mut dropped).await
     }
 
     /// How many times a fake yt-dlp ran.
@@ -2008,6 +2585,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         };
         let script = dir.path().join("yt-dlp");
@@ -2022,6 +2600,7 @@ mod tests {
             ffmpeg: dir.path().join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         (dir, tools, request)
     }
@@ -2105,6 +2684,7 @@ mod tests {
             ffmpeg: dir.path().join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         };
         let mut said = Vec::new();
         let info = fetch_info_waiting(&tools, "https://youtu.be/abc", &[0, 0], |note| {
@@ -2166,8 +2746,11 @@ mod tests {
 
     #[test]
     fn start_marker_parses() {
-        assert_eq!(parse_line("[ytd-start] 137+140"), Line::Start);
-        assert_eq!(parse_line("[ytd-start] mp4\r"), Line::Start);
+        assert_eq!(
+            parse_line("[ytd-start] 137+140"),
+            Line::Start("137+140".into())
+        );
+        assert_eq!(parse_line("[ytd-start] mp4\r"), Line::Start("mp4".into()));
     }
 
     #[test]
@@ -2179,6 +2762,7 @@ mod tests {
             speed: None,
             eta: None,
             format: "18".into(),
+            exact: true,
         };
         let merger = Line::Postprocess {
             started: true,
@@ -2186,7 +2770,13 @@ mod tests {
         };
         // Extraction noise changes nothing; the marker starts the download;
         // later progress keeps it; the merge shows as merging.
-        let lines = [Line::Other, Line::Start, progress(10), progress(50), merger];
+        let lines = [
+            Line::Other,
+            Line::Start("18".into()),
+            progress(10),
+            progress(50),
+            merger,
+        ];
         let mut started = false;
         let mut seen = Vec::new();
         for line in &lines {
@@ -2221,23 +2811,6 @@ mod tests {
     }
 
     #[test]
-    fn totals_add_streams_and_respect_expected() {
-        let mut totals = Totals::default();
-        totals.update("137".into(), 50, Some(100), true);
-        assert_eq!(
-            totals.total(150),
-            150,
-            "expected covers the audio not yet started"
-        );
-        assert!(totals.estimated());
-        totals.update("137".into(), 50, Some(100), false);
-        totals.update("140".into(), 10, Some(60), false);
-        assert!(!totals.estimated());
-        assert_eq!(totals.downloaded(), 60);
-        assert_eq!(totals.total(150), 160);
-    }
-
-    #[test]
     fn error_line_prefers_error_prefix() {
         let stderr = "WARNING: x\nERROR: [youtube] abc: Video unavailable\n\n";
         assert_eq!(error_line(stderr), "[youtube] abc: Video unavailable");
@@ -2255,12 +2828,29 @@ mod tests {
             ],
             "formats": [
                 {"format_id": "sb0", "ext": "mhtml", "vcodec": "none", "acodec": "none"},
-                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "filesize": 3000000},
-                {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 140.0},
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "filesize": 3000000, "language": "en"},
+                {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 140.0, "language": "en"},
                 {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "fps": 30},
                 {"format_id": "299", "ext": "mp4", "vcodec": "avc1.64002a", "acodec": "none", "height": 1080, "fps": 60},
                 {"format_id": "248", "ext": "webm", "vcodec": "vp9", "acodec": "none", "height": 1080},
-                {"format_id": "18", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360}
+                {"format_id": "18", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "language": "en"}
+            ]
+        }"#;
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// A video YouTube dubbed: its own track, two dubs (the German one at a
+    /// higher bitrate), a descriptive track and the original as "stable volume".
+    fn dubbed() -> VideoInfo {
+        let json = r#"{
+            "id": "d", "title": "D", "language": "en",
+            "formats": [
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "fps": 30, "language_preference": -1},
+                {"format_id": "233", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 256.0, "language": "de", "language_preference": -1, "format_note": "German (dubbed)"},
+                {"format_id": "234", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 48.0, "language": "ja", "language_preference": -1, "format_note": "Japanese"},
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "language": "en", "language_preference": 10, "format_note": "medium, (original)"},
+                {"format_id": "235", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 48.0, "language": "en.desc", "language_preference": -10, "format_note": "English descriptive"},
+                {"format_id": "140-drc", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "language": "en", "language_preference": 10, "format_note": "medium, (original), DRC"}
             ]
         }"#;
         serde_json::from_str(json).unwrap()
@@ -2289,12 +2879,232 @@ mod tests {
         assert_eq!(info.format("299").unwrap().label(), "1080p60 · mp4 · avc1");
         assert_eq!(
             info.format("140").unwrap().label(),
-            "130 kbps · m4a · mp4a · 2.86 MB"
+            "130 kbps · m4a · mp4a · English · 2.86 MB"
+        );
+        assert_eq!(
+            info.format("18").unwrap().label(),
+            "360p · mp4 · avc1 · English"
         );
         assert_eq!(
             info.thumbnail_url().as_deref(),
             Some("https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=1")
         );
         assert_eq!(info.duration_text(), "1:02:05");
+        assert_eq!(info.sound_tracks(), ["English"]);
+    }
+
+    #[test]
+    fn a_dubbed_video_offers_its_own_track_first_and_says_which_is_which() {
+        let info = dubbed();
+        let ids = |list: Vec<&Format>| list.iter().map(|f| f.format_id.clone()).collect::<Vec<_>>();
+        // The original comes first whatever a dub's bitrate is; descriptive last.
+        let order = ["140", "140-drc", "233", "234", "235"];
+        assert_eq!(ids(info.audio_choices(DownloadKind::Audio)), order);
+        assert_eq!(ids(info.audio_choices(DownloadKind::Merged)), order);
+        assert_eq!(
+            info.sound_tracks(),
+            [
+                "English (original)",
+                "German (dubbed)",
+                "Japanese",
+                "English (descriptive)"
+            ]
+        );
+        assert_eq!(
+            info.format("233").unwrap().label(),
+            "256 kbps · m4a · mp4a · German (dubbed)"
+        );
+        assert_eq!(
+            info.format("140-drc").unwrap().label(),
+            "130 kbps · m4a · mp4a · English (original) · stable volume"
+        );
+        assert_eq!(
+            info.format("137").unwrap().track(),
+            None,
+            "no sound: no language"
+        );
+        assert_eq!(info.language_name().as_deref(), Some("English"));
+
+        // The sound of what is queued.
+        assert_eq!(
+            info.sound_language(DownloadKind::Audio, None, Some("233"))
+                .as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            info.sound_language(DownloadKind::Merged, Some("137"), Some("233"))
+                .as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            info.sound_language(DownloadKind::Audio, None, None)
+                .as_deref(),
+            Some("en"),
+            "the best stream is the original"
+        );
+        assert_eq!(
+            info.sound_language(DownloadKind::Video, Some("137"), None),
+            None
+        );
+        assert_eq!(
+            info.sound_language(DownloadKind::Audio, None, Some("999")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_video_language_stands_in_when_no_stream_says() {
+        let info: VideoInfo = serde_json::from_str(
+            r#"{
+                "id": "p", "title": "P", "language": "pt-BR",
+                "formats": [
+                    {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080},
+                    {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "language": "  "}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(info.sound_tracks().is_empty());
+        assert!(info.format("140").unwrap().track().is_none());
+        assert_eq!(
+            info.language_name().as_deref(),
+            Some("Brazilian Portuguese")
+        );
+        assert_eq!(
+            info.sound_language(DownloadKind::Merged, Some("137"), Some("140"))
+                .as_deref(),
+            Some("pt-BR")
+        );
+        // Said by nobody: nothing is claimed.
+        let mute: VideoInfo = serde_json::from_str(
+            r#"{"formats": [{"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2"}]}"#,
+        )
+        .unwrap();
+        assert!(mute.sound_tracks().is_empty());
+        assert_eq!(mute.language_name(), None);
+        assert_eq!(
+            mute.sound_language(DownloadKind::Audio, None, Some("140")),
+            None
+        );
+        assert_eq!(mute.format("140").unwrap().label(), "m4a · mp4a");
+    }
+
+    /// A fake yt-dlp for a split stream (aria2c's place is set, so ytd asks
+    /// its interface): it says the stream began, brings a MiB when `bring`
+    /// says, and then does what `tail` says. Its pid is kept, to see that
+    /// ytd ended it, and how often it ran in `count`.
+    #[cfg(unix)]
+    fn split_fake(bring: bool, tail: &str) -> (tempfile::TempDir, ToolPaths, DownloadRequest) {
+        let dir = tempfile::tempdir().unwrap();
+        let request = request_in(&dir.path().join("out"), "clip", DownloadKind::Merged);
+        let root = dir.path().display().to_string();
+        let parts = request.partial_dir().display().to_string();
+        let bring = if bring {
+            format!(
+                "head -c 1048576 /dev/zero | tr '\\0' x > '{parts}/clip.f137.mp4.part'\necho '[ytd] 1048576 104857600 NA 1000 10 137+140'\n"
+            )
+        } else {
+            String::new()
+        };
+        let script = dir.path().join("yt-dlp");
+        // As yt-dlp prints it with the cover on: the stream is announced,
+        // then the cover is converted, then the transfer begins.
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ > '{root}/pid'\n\
+                 n=$(cat '{root}/count' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{root}/count'\n\
+                 echo '[ytd-start] 137+140'\n\
+                 echo '[ytd-pp] started ThumbnailsConvertor' >&2\n\
+                 echo '[ThumbnailsConvertor] Converting thumbnail \"/tmp/x.webp\" to jpg'\n\
+                 echo '[ytd-pp] finished ThumbnailsConvertor' >&2\n\
+                 {bring}{tail}\n"
+            ),
+        );
+        mkdir(&request.partial_dir());
+        let tools = ToolPaths {
+            ytdlp: script,
+            ffmpeg: dir.path().join("ffmpeg"),
+            deno: None,
+            cookies: None,
+            aria2c: Some(dir.path().join("aria2c")),
+            connections: 4,
+        };
+        (dir, tools, request)
+    }
+
+    /// A connection that stays open and brings nothing, as aria2c had one
+    /// for minutes on end: ytd ends the run, starts it again, and gives up
+    /// with the reason when nothing ever comes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_silent_stream_is_started_again() {
+        let (dir, tools, request) = split_fake(false, "exec sleep 600");
+        let error = retrying_with_silence(
+            &tools,
+            &request,
+            &ProgressHandle::Hidden,
+            &[0, 0],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("the connection brought nothing for 1 second"),
+            "{text}"
+        );
+        assert!(text.contains("3 tries in"), "{text}");
+        assert!(text.contains("brought no more bytes"), "{text}");
+        assert_eq!(count(&dir), 3);
+        // Nothing is left behind: each run ended with its silent process.
+        let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the silent process is gone");
+    }
+
+    /// Bytes that keep coming are not silence, however slow, and neither is
+    /// the work that follows the download.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_bytes_and_the_merger_are_not_silence() {
+        let (_dir, tools, request) = split_fake(
+            true,
+            "i=1; while [ $i -le 3 ]; do sleep 0.4; echo \"[ytd] $((i * 1048576)) 104857600 NA 1000 10 137+140\"; i=$((i+1)); done\necho '[ytd-file] /tmp/out.mp4'",
+        );
+        let file = retrying_with_silence(
+            &tools,
+            &request,
+            &ProgressHandle::Hidden,
+            &[],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file, PathBuf::from("/tmp/out.mp4"));
+
+        let (_dir, tools, request) = split_fake(
+            true,
+            "echo '[ytd-pp] started Merger' >&2\nsleep 1.5\necho '[ytd-file] /tmp/out.mp4'",
+        );
+        let file = retrying_with_silence(
+            &tools,
+            &request,
+            &ProgressHandle::Hidden,
+            &[],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file, PathBuf::from("/tmp/out.mp4"));
     }
 }

@@ -142,6 +142,8 @@ With auto-update on, `ytd.app` updates itself in place from 4.1.2 on (it replace
 
    Files get the video's cover, title, channel, date, link and chapters, so music and video players show them. The cover goes into MP4 and MP3 only (webm can't hold one), and a trimmed clip gets no chapters. Turn this off under settings → **downloads**.
 4. Pick the quality, rename the file if you like, and optionally set trim start/end times.
+
+   Every stream with sound says at the end of its line which language it is in (`130 kbps · m4a · mp4a · German · 8.96 MB`), and under the title the card says what the video's sound comes in (`audio: American English (original) · French · German · …`). Where a video is dubbed, its own track comes first in the audio choice and the dubbed ones follow, and the track picked is asked for by its language when the download starts (yt-dlp numbers such tracks anew each time it reads the page). A job keeps its language for its row in the queue (`MP3 · English`), which the search knows too. When only the video's own language is known, the card says `language: …` instead.
 5. Click **add to queue**, or **dismiss** to drop the preview.
 
 Without a name of your own, the file is named after the video's title: every letter and digit is kept, whatever the language (`Как заваривать чай — 60 секунд` becomes `Как-заваривать-чай---60-секунд`), each other character becomes `-`, and the date and time follow. A title too long for a file name is cut at the end of a letter. A name you type keeps its spaces and punctuation; only the characters a file name can't hold on some system (`< > : " / \ | ? *`) become `-`.
@@ -154,6 +156,7 @@ Queue:
 
 - An empty queue shows a single line in the middle of the window.
 - Downloads run in parallel up to the limit in settings (default 2).
+- **This is the multi-thread build (`-mt`).** Each stream is fetched with aria2c over the connections settings → downloads → **connections per download** names (4 unless changed; 1 is yt-dlp's own downloader), each request about 4 MiB, so that a connection which drops or slows holds up only its own piece while the others go on. While a stream is split, its row shows a map of the file (one column per few pieces, lit where they are in; the file starts on the left), how many connections are at work out of those the setting allows (`4 connections`, or `1 of 4 connections` when the server gave fewer), the speed of each when there are several, and how many had to be opened again after a break (`no reconnects` when none). The speed and the time left are measured over the last twenty seconds of the whole job, both streams of a merge counted, and shown as what they are: an estimate (`eta ~1 minute 52 seconds`). A connection that stays open and brings nothing is noticed: after 30 s without a byte the run starts again from the pieces already there, as after a dropped connection. aria2c is installed beside the other tools on first use. A trim is not split. This build never updates itself, and it shares the ordinary ytd's settings, cookies and queue: don't run both at once.
 - A new download shows **starting** with a sliding bar while yt-dlp reads the video page, then **downloading** with its progress. A trimmed download has no size until it ends, so its bar keeps sliding. If its audio comes out shorter than its video (YouTube can drop the connection while ffmpeg re-encodes a long trim), ytd renames it "<name> (short audio)" and downloads it once more. A second file cut the same way means the video's own audio is shorter: it is kept and the marked one removed. Otherwise the job fails with that reason and keeps the longer file under the marked name, and trying the job again downloads it again. **merging** and **converting** show while ffmpeg finishes the file, then **embedding** while the cover and tags go in. If the cover can't be added, the file is saved without it and its row says **saved without cover**; if the tags can't, it is saved bare (**saved without cover, tags or chapters**).
 - **pause** keeps the partial file and **resume** continues from it. **stop** cancels and deletes the partial files.
 - **A link that keeps dropping is waited out.** When the connection drops, yt-dlp reconnects on its own: 20 tries, sleeping 1 to 10 s between them, and the row says **reconnecting (3/20): connection reset**. If it gives up anyway, the job shows **retrying** with the reason and when the next try comes (5 s, then 10, 20, 40, 60 and 60), and yt-dlp runs again from the partial files. A try that brought more bytes starts those waits over, so a link that drops every few minutes still gets there. Only when seven tries in a row bring nothing does the job fail, with the reason and how long it tried. **pause** and **stop** work while it waits. A failure of the video itself (private, removed, no such format) is not tried again. Reading a link's page is tried again the same way (after 2, 4 and 8 s) when the connection drops.
@@ -198,7 +201,7 @@ A cookies.txt export stops working once the browser that exported it refreshes t
 ```text
 ytd                      interactive prompts (URL, type, quality, name, trim)
 ytd get <url> [options]  download without prompts
-ytd formats <url>        list the formats a video offers
+ytd formats <url>        list the formats a video offers, each with its language
 ytd tools [status|install|update [--force]]
 ytd cookies [status|browser <name>|file <path>|off]
 ```
@@ -215,10 +218,11 @@ Each command first installs any tool ytd is missing, ytd's own ffmpeg included. 
 |---|---|
 | `--kind merged\|audio\|video\|single` | what to download (default `merged`) |
 | `--video <id\|1080p\|best>` | video stream (default: best) |
-| `--audio <id\|best>` | audio stream (default: best) |
+| `--audio <id\|best>` | audio stream (default: best: where a video is dubbed, its own track) |
 | `--name <file>` | output name, extension optional; without it the file is named after the video's title, as in the GUI |
 | `--start <t>` `--end <t>` | trim, e.g. `3`, `3:00` or `1:02:03` |
 | `--dir <folder>` | where to save |
+| `--connections <N>` | connections per stream for this run (1: yt-dlp's own downloader; default: the setting) |
 | `--no-embed` | no cover, tags or chapters for this run (the GUI's **add cover, tags and chapters** setting is the default; works with every command) |
 
 Example: `ytd get https://www.youtube.com/watch?v=jNQXAC9IVRw --kind audio --start 3 --end 0:10`

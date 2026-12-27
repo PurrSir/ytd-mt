@@ -22,6 +22,15 @@ fn size_text(snapshot: &JobSnapshot) -> Option<String> {
     }
 }
 
+/// `1 connection`, `4 connections`.
+fn plural(count: u32, what: &str) -> String {
+    if count == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{count} {what}s")
+    }
+}
+
 /// Running rows are dimmer; finished rows light up.
 fn row_accent(palette: Theme, settled: bool) -> Color32 {
     if settled {
@@ -88,6 +97,11 @@ fn job_matches(job: &Job, query: &str) -> bool {
     [
         job.request.kind.label().to_string(),
         job.request.kind.short().to_string(),
+        job.request
+            .audio_language
+            .as_deref()
+            .map(crate::langs::name)
+            .unwrap_or_default(),
         job.request.url.clone(),
         job.request.title.clone(),
         job.request.dir.display().to_string(),
@@ -146,11 +160,16 @@ fn job_row(ui: &mut egui::Ui, job: &Job, palette: Theme, alt: bool) -> Option<Ro
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(job.request.kind.short())
-                                .size(11.0)
-                                .color(palette.dim),
-                        );
+                        // `MP3 · English`: the language of the sound queued.
+                        let kind = match &job.request.audio_language {
+                            Some(code) => format!(
+                                "{} · {}",
+                                job.request.kind.short(),
+                                crate::langs::name(code)
+                            ),
+                            None => job.request.kind.short().to_string(),
+                        };
+                        ui.label(RichText::new(kind).size(11.0).color(palette.dim));
                         let folder = snap
                             .output()
                             .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -181,6 +200,10 @@ fn job_row(ui: &mut egui::Ui, job: &Job, palette: Theme, alt: bool) -> Option<Ro
                 snapshot_fraction(snap)
             };
             paint_progress(ui, accent, palette.bg, fraction, None);
+            // The stream as aria2c has it: which parts of the file are in.
+            if let Some(map) = (!finished).then(|| snap.pieces()).flatten() {
+                paint_piece_map(ui, accent, palette.bg, &map);
+            }
             let speed = snap.speed.load(Ordering::Relaxed);
             let eta = snap.eta.load(Ordering::Relaxed);
             let mut stats = vec![status.clone()];
@@ -190,16 +213,49 @@ fn job_row(ui: &mut egui::Ui, job: &Job, palette: Theme, alt: bool) -> Option<Ro
             if let (true, Some(note)) = (done, snap.note()) {
                 stats.push(note);
             }
+            // Speed and time left are measured over the last twenty seconds
+            // of the whole job (`meter`), so they agree with each other.
             if !finished && !paused && speed > 1 {
                 stats.push(format_speed(speed as f64));
                 let eta = (eta != u64::MAX).then(|| Duration::from_secs(eta));
-                stats.push(format!("eta {}", format_eta(eta)));
+                stats.push(format!("eta ~{}", progress::format_eta_fine(eta)));
+            }
+            // `4 connections`, or fewer than the setting allows: `1 of 4
+            // connections`.
+            let connections = snap.connections.load(Ordering::Relaxed);
+            let allowed = snap.max_connections.load(Ordering::Relaxed);
+            if !finished && connections > 0 {
+                if allowed > connections {
+                    stats.push(format!("{connections} of {allowed} connections"));
+                } else {
+                    stats.push(plural(connections, "connection"));
+                }
+            }
+            // Said even when none was needed: that is news too.
+            let reconnects = snap.reconnects.load(Ordering::Relaxed);
+            if !finished {
+                stats.push(if reconnects == 0 {
+                    "no reconnects".to_string()
+                } else {
+                    plural(reconnects, "reconnect")
+                });
             }
             ui.label(
                 RichText::new(stats.join("  "))
                     .size(12.0)
                     .color(palette.dim),
             );
+            // The speed of every connection at work: aria2c names none of
+            // them, and their order changes, so they are a list.
+            let speeds = snap.connection_speeds();
+            if !finished && !paused && speeds.len() > 1 {
+                let list = speeds
+                    .iter()
+                    .map(|speed| format_speed(*speed as f64))
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                ui.label(RichText::new(list).size(12.0).color(palette.dim));
+            }
             // Why it waits before a try, or that it is reconnecting: without
             // it a frozen bar looks like a hang.
             if let Some(detail) = snap.detail().filter(|_| !finished) {
@@ -311,6 +367,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: Some("en".into()),
             embed: false,
         };
         Job {
@@ -320,6 +377,145 @@ mod tests {
             added: "2026-11-26 10:00".into(),
             extra: Default::default(),
         }
+    }
+
+    /// The row as drawn off screen: every text it lays out, and how many
+    /// cells of its piece map are lit.
+    fn drawn(job: &Job) -> (Vec<String>, usize) {
+        let palette = theme(ThemeId::Amber);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 320.0),
+            )),
+            ..Default::default()
+        };
+        let output = egui::Context::default().run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    job_row(ui, job, palette, false);
+                });
+        });
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        // The map's cells are 5 px high; the bar above them 8.
+        let lit = output
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill != palette.bg && rect.rect.height() < 6.0,
+                _ => false,
+            })
+            .count();
+        (texts, lit)
+    }
+
+    #[test]
+    fn a_split_stream_says_what_its_connections_do() {
+        let job = sample_job("Sintel", "https://example.com/v", "/tmp/ytd");
+        let snap = &job.snapshot;
+        let handle = ProgressHandle::Gui(std::sync::Arc::clone(snap));
+        handle.set_status(progress::DOWNLOADING);
+        handle.set_length(100 * 1024 * 1024);
+        handle.set_position(40 * 1024 * 1024);
+        handle.set_rate(Some(2_500_000.0), Some(26));
+        snap.set_max_connections(4);
+        snap.set_connections(4);
+        snap.add_reconnect();
+        snap.add_reconnect();
+        snap.set_connection_speeds(vec![900_000, 800_000, 500_000, 300_000]);
+        // Twelve pieces, all in.
+        snap.set_pieces(Some(crate::aria2::PieceMap::new(
+            vec![0xff, 0xf0],
+            12,
+            8 * 1024 * 1024,
+        )));
+        let (texts, lit) = drawn(&job);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("downloading  40.00 MB / 100.00 MB"),
+            "{joined}"
+        );
+        assert!(joined.contains("2.38 MB/s"), "{joined}");
+        assert!(joined.contains("eta ~26 seconds"), "{joined}");
+        assert!(joined.contains("4 connections"), "{joined}");
+        assert!(joined.contains("2 reconnects"), "{joined}");
+        assert!(
+            joined.contains("878.91 KB/s   781.25 KB/s   488.28 KB/s   292.97 KB/s"),
+            "the speed of every connection: {joined}"
+        );
+        assert_eq!(lit, 12, "a cell per piece, all lit");
+
+        // Paused (the engine sets the flag and the status): the map stays, the
+        // connections' speeds go.
+        snap.set_paused(true);
+        handle.set_status(progress::PAUSED);
+        let (texts, lit) = drawn(&job);
+        let joined = texts.join("\n");
+        assert!(joined.contains("paused"), "{joined}");
+        assert!(!joined.contains("KB/s   "), "{joined}");
+        assert!(!joined.contains("eta"), "{joined}");
+        assert_eq!(lit, 12);
+
+        // Done with: nothing of the connections is said any more.
+        snap.set_paused(false);
+        snap.mark_finished();
+        let (texts, lit) = drawn(&job);
+        let joined = texts.join("\n");
+        assert!(joined.contains("done"), "{joined}");
+        assert!(!joined.contains("connection"), "{joined}");
+        assert_eq!(lit, 0);
+    }
+
+    /// Fewer connections at work than the setting allows: the row says so,
+    /// and it says that no connection had to be opened again.
+    #[test]
+    fn a_row_says_how_many_of_the_allowed_connections_work() {
+        let job = sample_job("Sintel", "https://example.com/v", "/tmp/ytd");
+        let snap = &job.snapshot;
+        let handle = ProgressHandle::Gui(std::sync::Arc::clone(snap));
+        handle.set_status(progress::DOWNLOADING);
+        snap.set_max_connections(4);
+        snap.set_connections(1);
+        let joined = drawn(&job).0.join("\n");
+        assert!(joined.contains("1 of 4 connections"), "{joined}");
+        assert!(joined.contains("no reconnects"), "{joined}");
+        assert!(
+            !joined.contains("KB/s   "),
+            "one connection's speed is the job's: {joined}"
+        );
+        // The setting met.
+        snap.set_connections(4);
+        let joined = drawn(&job).0.join("\n");
+        assert!(joined.contains("4 connections"), "{joined}");
+        assert!(!joined.contains(" of 4 "), "{joined}");
+    }
+
+    #[test]
+    fn a_row_names_the_language_of_its_sound() {
+        let mut job = sample_job("Sintel", "https://example.com/v", "/tmp/ytd");
+        let joined = drawn(&job).0.join("\n");
+        assert!(joined.contains("MP3 · English"), "{joined}");
+        assert!(job_matches(&job, "english"));
+        assert!(job_matches(&job, "ENGLISH"));
+        assert!(!job_matches(&job, "german"));
+        // A job queued before the language was kept says nothing of it.
+        job.request.audio_language = None;
+        let joined = drawn(&job).0.join("\n");
+        assert!(joined.contains("MP3"), "{joined}");
+        assert!(!joined.contains("English"), "{joined}");
+        assert!(!job_matches(&job, "english"));
+        // A code without a name is shown as it is.
+        job.request.audio_language = Some("qtx".into());
+        let joined = drawn(&job).0.join("\n");
+        assert!(joined.contains("MP3 · qtx"), "{joined}");
     }
 
     #[test]

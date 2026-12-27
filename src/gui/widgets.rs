@@ -165,6 +165,43 @@ pub(super) fn paint_progress(
     }
 }
 
+/// The stream as aria2c has it: a column per few pieces, lit where they are
+/// in. The file starts on the left.
+pub(super) fn paint_piece_map(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    track: Color32,
+    map: &crate::aria2::PieceMap,
+) {
+    const H: f32 = 5.0;
+    let width = ui.available_width().max(1.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, H), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, track);
+    // Never thinner than two pixels.
+    let columns = map.pieces.min((width / 2.0).max(1.0) as u32);
+    let step = width / columns.max(1) as f32;
+    let gap = if step >= 4.0 { 1.0 } else { 0.0 };
+    for column in 0..columns {
+        let share = map.column(column, columns);
+        if share <= 0.0 {
+            continue;
+        }
+        let x = rect.left() + column as f32 * step;
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top()),
+            egui::vec2((step - gap).max(0.5), H),
+        );
+        painter.rect_filled(cell, 1.0, mix_rgb(track, accent, share));
+    }
+    response.on_hover_text(format!(
+        "file map: {} of {} pieces ({} each) are in; the file starts on the left",
+        map.done(),
+        map.pieces,
+        format_size(map.piece_length)
+    ));
+}
+
 fn glass_text_wash() -> Color32 {
     Color32::from_rgba_unmultiplied(16, 14, 16, 110)
 }

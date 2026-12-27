@@ -71,8 +71,13 @@ fn is_newer(tag: &str, current: &str) -> bool {
     }
 }
 
-/// A newer release with an asset for this build, if there is one.
+/// A newer release with an asset for this build, if there is one. The
+/// multi-thread build never updates itself: a release of ytd would replace
+/// it with the ordinary one.
 pub async fn check(kind: AppKind) -> Result<Option<AvailableUpdate>> {
+    if !SELF_UPDATES {
+        return Ok(None);
+    }
     check_with(
         &tools::http_client()?,
         &Github::default(),
@@ -81,6 +86,9 @@ pub async fn check(kind: AppKind) -> Result<Option<AvailableUpdate>> {
     )
     .await
 }
+
+/// Whether this build looks for a newer ytd release of its own.
+const SELF_UPDATES: bool = false;
 
 async fn check_with(
     client: &reqwest::Client,

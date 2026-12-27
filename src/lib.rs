@@ -4,11 +4,14 @@
 //! and the egui GUI (`gui`, behind the `gui` feature). Fronts only read
 //! [`progress::JobSnapshot`]s; they never touch a running download directly.
 
+pub mod aria2;
 pub mod config;
 pub mod cookies;
 pub mod fsutil;
 pub mod icon_raster;
 pub mod jobs;
+pub mod langs;
+pub mod meter;
 pub mod progress;
 pub mod request;
 pub mod session;

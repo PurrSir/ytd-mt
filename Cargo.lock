@@ -4763,7 +4763,7 @@ dependencies = [
 
 [[package]]
 name = "ytd"
-version = "4.1.12"
+version = "4.1.12-mt"
 dependencies = [
  "anyhow",
  "chrono",

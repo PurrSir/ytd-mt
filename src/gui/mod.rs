@@ -17,7 +17,7 @@ use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Sense, Stroke, T
 
 use crate::config;
 use crate::cookies::{self, Browser, CookieSource};
-use crate::progress::{self, format_eta, format_size, format_speed, JobSnapshot, ProgressHandle};
+use crate::progress::{self, format_size, format_speed, JobSnapshot, ProgressHandle};
 use crate::request::{clean_name, default_name, DownloadKind, DownloadRequest};
 use crate::session::{Hydrate, Job, Session, SessionEvent};
 use crate::slots::{DEFAULT_MAX_DOWNLOADS, MAX_DOWNLOADS_CAP};
@@ -87,7 +87,11 @@ pub fn run() -> eframe::Result<()> {
         vsync: !cfg!(target_os = "linux"),
         ..Default::default()
     };
-    eframe::run_native("ytd", options, Box::new(|cc| Ok(Box::new(GuiApp::new(cc)))))
+    eframe::run_native(
+        "ytd-mt",
+        options,
+        Box::new(|cc| Ok(Box::new(GuiApp::new(cc)))),
+    )
 }
 
 enum ToolsState {
@@ -140,6 +144,8 @@ pub struct GuiApp {
     /// Add the cover, tags and chapters to new jobs (`config.embed`).
     embed: bool,
     max_downloads: u8,
+    /// Connections per stream (`config.connections`); 1 is yt-dlp's own downloader.
+    connections: u8,
     auto_update: bool,
     /// The auto-update check already ran this session.
     checked_updates: bool,
@@ -223,6 +229,7 @@ impl GuiApp {
             download_dir: cfg.download_dir(),
             embed: cfg.embed(),
             max_downloads: crate::slots::clamp_max_downloads(max_downloads),
+            connections: cfg.connections,
             auto_update: cfg.auto_update,
             checked_updates: false,
             tool_update_pending: Vec::new(),
@@ -487,6 +494,20 @@ impl GuiApp {
         if let Some(mut tools) = self.session.tools() {
             tools.cookies = source;
             self.session.set_tools(tools);
+        }
+    }
+
+    /// Streams are fetched over `count` connections from now on. aria2c is
+    /// needed once that is above 1: missing, it is installed as at startup.
+    fn set_connections(&mut self, count: u8) {
+        self.connections = count;
+        self.save_config(move |cfg| cfg.connections = count);
+        if let Some(mut tools) = self.session.tools() {
+            tools.connections = count;
+            self.session.set_tools(tools);
+        }
+        if count > 1 && tools::locate(Tool::Aria2c).is_none() && !self.tools_installing() {
+            self.setup_tools(None);
         }
     }
 

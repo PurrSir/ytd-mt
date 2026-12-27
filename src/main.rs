@@ -66,10 +66,14 @@ enum Command {
         /// Folder to save into (default: the configured download folder).
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Connections per stream for this run (1 is yt-dlp's own downloader;
+        /// default: the setting).
+        #[arg(long, value_name = "N")]
+        connections: Option<u8>,
     },
     /// List the formats a video offers.
     Formats { url: String },
-    /// Show, install or update yt-dlp, ffmpeg and deno.
+    /// Show, install or update yt-dlp, ffmpeg, deno and aria2c.
     Tools {
         #[command(subcommand)]
         action: Option<ToolsAction>,
@@ -255,8 +259,13 @@ async fn run(cli: Cli) -> Result<()> {
             start,
             end,
             dir,
+            connections,
         }) => {
             let tools = ensure().await?;
+            let tools = match connections {
+                Some(count) => with_connections(tools, count).await?,
+                None => tools,
+            };
             let info = fetch(&tools, &url).await?;
             let trim =
                 TrimRange::parse(start.as_deref().unwrap_or(""), end.as_deref().unwrap_or(""))?;
@@ -289,6 +298,14 @@ async fn run(cli: Cli) -> Result<()> {
 
 fn print_formats(info: &VideoInfo) {
     println!("{}", info.title);
+    // What language the sound is in: where there are several tracks, the
+    // audio formats are a choice between them.
+    let tracks = info.sound_tracks();
+    if !tracks.is_empty() {
+        println!("audio: {}", tracks.join(" · "));
+    } else if let Some(name) = info.language_name() {
+        println!("language: {name}");
+    }
     println!("{:<12} {:<6} details", "id", "type");
     for format in &info.formats {
         let kind = match (format.has_video(), format.has_audio()) {
@@ -347,12 +364,14 @@ fn build_request(
         .flatten()
         .filter_map(|id| info.format(id).and_then(Format::size))
         .sum();
+    let audio_language = info.sound_language(kind, video.as_deref(), audio.as_deref());
     DownloadRequest {
         url: url.to_string(),
         title: info.title.clone(),
         kind,
         video_format: video,
         audio_format: audio,
+        audio_language,
         name,
         dir: dir.unwrap_or_else(|| config::load_config().download_dir()),
         trim_start: trim.start,
@@ -443,6 +462,20 @@ async fn ensure_tools(cookies: Option<CookieSource>) -> Result<ToolPaths> {
         eprintln!("Warning: deno not found; some YouTube formats may be missing.");
     }
     Ok(paths)
+}
+
+/// `tools` set to split streams over `connections`, aria2c installed when
+/// the count needs it.
+async fn with_connections(mut tools: ToolPaths, connections: u8) -> Result<ToolPaths> {
+    tools.connections = config::normalize_connections(connections);
+    if tools.connections > 1 && tools.aria2c.is_none() {
+        tools::install(Tool::Aria2c, &ProgressHandle::cli(Tool::Aria2c.key())).await?;
+        tools.aria2c = tools::locate(Tool::Aria2c);
+        if tools.aria2c.is_none() {
+            bail!("aria2c could not be installed: use --connections 1");
+        }
+    }
+    Ok(tools)
 }
 
 async fn tools_command(action: ToolsAction) -> Result<()> {

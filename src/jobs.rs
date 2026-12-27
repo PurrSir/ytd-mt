@@ -137,6 +137,7 @@ mod tests {
                 trim_start: None,
                 trim_end: None,
                 expected_size: 0,
+                audio_language: None,
                 embed: false,
             },
             added: "2026-11-25".into(),

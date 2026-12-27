@@ -1,6 +1,6 @@
 [package]
 name = "ytd"
-version = "4.1.12"
+version = "4.1.12-mt"
 edition = "2021"
 description = "Desktop video downloader (GUI and CLI) built on yt-dlp and ffmpeg, with a download queue and auto-installed tools."
 license = "ISC"
@@ -8,7 +8,7 @@ repository = "https://github.com/danted4/ytd"
 readme = "readme.md"
 keywords = ["youtube", "yt-dlp", "downloader", "ffmpeg", "gui"]
 rust-version = "1.85"
-default-run = "ytd"
+default-run = "ytd-mt"
 
 [features]
 default = []
@@ -89,11 +89,11 @@ name = "ytd"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ytd"
+name = "ytd-mt"
 path = "src/main.rs"
 
 [[bin]]
-name = "ytd-gui"
+name = "ytd-gui-mt"
 path = "src/bin/ytd-gui.rs"
 required-features = ["gui"]
 

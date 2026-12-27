@@ -1,10 +1,11 @@
 //! What the user asked for, and the yt-dlp arguments that produce it.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::aria2::Endpoint;
 use crate::fsutil::{sanitize_file_name, title_slug};
 use crate::tools::ToolPaths;
 use crate::trim::TrimRange;
@@ -69,6 +70,11 @@ pub struct DownloadRequest {
     pub video_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_format: Option<String>,
+    /// The language of the sound (`en`, `pt-BR`), as yt-dlp told of it when
+    /// the job was queued; the queue says it next to the kind. Jobs saved
+    /// before it was kept know none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_language: Option<String>,
     /// File name without extension.
     pub name: String,
     pub dir: PathBuf,
@@ -113,10 +119,16 @@ impl DownloadRequest {
     }
 
     /// yt-dlp `-f`. Falls back to sensible "best" selectors when no format
-    /// was picked (CLI `get` without `--video`/`--audio`).
+    /// was picked (CLI `get` without `--video`/`--audio`). An audio stream of
+    /// a video with several tracks is asked for by its language
+    /// ([`Self::stream_selector`]).
     pub fn format_selector(&self) -> String {
         let video = self.video_format.as_deref();
-        let audio = self.audio_format.as_deref();
+        let audio = self
+            .audio_format
+            .as_deref()
+            .map(|id| Self::stream_selector(id, self.audio_language.as_deref()));
+        let audio = audio.as_deref();
         match self.kind {
             DownloadKind::Merged => match (video, audio) {
                 (Some(v), Some(a)) => format!("{v}+{a}"),
@@ -127,6 +139,26 @@ impl DownloadRequest {
             DownloadKind::Audio => audio.unwrap_or("ba/b").to_string(),
             DownloadKind::Video => video.unwrap_or("bv*/b").to_string(),
             DownloadKind::Single => video.unwrap_or("b").to_string(),
+        }
+    }
+
+    /// yt-dlp's words for stream `id`, whose language is known to be
+    /// `language`. Where a video offers several tracks of one itag, yt-dlp
+    /// numbers them as it lists them (`139-4`), and the list is made anew at
+    /// every reading of the page: the number of a track can differ, or be
+    /// gone, when the download starts. So such a track is asked for by its
+    /// itag and language, and by its number only if nothing says a language
+    /// then. A stream with a number of its own (`140`, `140-drc`) keeps it.
+    pub fn stream_selector(id: &str, language: Option<&str>) -> String {
+        let numbered = id.split_once('-').is_some_and(|(itag, track)| {
+            itag.bytes().all(|b| b.is_ascii_digit()) && track.bytes().all(|b| b.is_ascii_digit())
+        });
+        match (numbered, language.map(str::trim).filter(|l| !l.is_empty())) {
+            (true, Some(language)) => {
+                let itag = id.split('-').next().unwrap_or_default();
+                format!("bestaudio[format_id^={itag}-][language={language}]/{id}")
+            }
+            _ => id.to_string(),
         }
     }
 
@@ -196,7 +228,25 @@ impl DownloadRequest {
     /// [`Self::ytdlp_args`], leaving out the cover when `cover` is false
     /// (a retry after the cover could not be added).
     pub fn ytdlp_args_with(&self, tools: &ToolPaths, cover: bool) -> Vec<OsString> {
+        self.ytdlp_args_for(tools, cover, None)
+    }
+
+    /// [`Self::ytdlp_args_with`], with aria2c's interface on at `rpc` for a
+    /// split stream: ytd reads the exact counts, the pieces and each
+    /// connection's speed there, and is the one to end aria2c.
+    pub fn ytdlp_args_for(
+        &self,
+        tools: &ToolPaths,
+        cover: bool,
+        rpc: Option<&Endpoint>,
+    ) -> Vec<OsString> {
         let mut args: Vec<OsString> = common_args(tools, &self.url);
+        // A stream split over connections: aria2c fetches the https streams
+        // and reports its progress in lines ytd reads. A trim is ffmpeg's,
+        // which reads the stream itself.
+        if let Some((aria2c, connections)) = tools.split().filter(|_| !self.trim().is_set()) {
+            args.extend(aria2_args(&aria2c, connections, self.expected_size, rpc));
+        }
         let mut home = OsString::from("home:");
         home.push(self.dir.as_os_str());
         let mut temp = OsString::from("temp:");
@@ -345,6 +395,59 @@ pub fn common_args(tools: &ToolPaths, url: &str) -> Vec<OsString> {
     args
 }
 
+/// About how large one request to the video server is when a stream is
+/// split. YouTube answers a request at full speed for a moment and then
+/// slowly, so short requests keep their speed.
+const ARIA2_REQUEST: u64 = 4 * 1024 * 1024;
+/// aria2c's splits for a stream whose size is unknown.
+const ARIA2_DEFAULT_SPLITS: u64 = 16;
+const ARIA2_MAX_SPLITS: u64 = 1024;
+
+/// yt-dlp's arguments for fetching the https streams with `aria2c`:
+/// `connections` at a time, each request about [`ARIA2_REQUEST`] (a small
+/// file gets fewer splits), a dropped connection tried again after 2 s and
+/// the stream given up after 20 tries, and its progress printed once a
+/// second. What is in the partial file is written down each second too,
+/// since a pause kills the processes: a later run then goes on from at most
+/// a second back. yt-dlp's own arguments for aria2c come first, so these
+/// win. With `rpc`, aria2c's interface is turned on as well (see
+/// [`crate::aria2`]).
+pub fn aria2_args(
+    aria2c: &Path,
+    connections: u8,
+    size: u64,
+    rpc: Option<&Endpoint>,
+) -> Vec<OsString> {
+    let connections = u64::from(connections.max(2));
+    let splits = if size == 0 {
+        ARIA2_DEFAULT_SPLITS
+    } else {
+        size.div_ceil(ARIA2_REQUEST)
+            .clamp(connections, ARIA2_MAX_SPLITS)
+    };
+    // yt-dlp names the downloader per protocol: both keys, for a plain
+    // http stream too.
+    let mut args: Vec<OsString> = Vec::new();
+    for scheme in ["https", "http"] {
+        let mut downloader = OsString::from(format!("{scheme}:"));
+        downloader.push(aria2c.as_os_str());
+        args.push("--downloader".into());
+        args.push(downloader);
+    }
+    let mut options = format!(
+        "aria2c:-x {connections} -s {splits} -k 1M --summary-interval=1 \
+         --console-log-level=notice --max-tries=20 --retry-wait=2 \
+         --connect-timeout=15 --timeout=30 --auto-save-interval=1"
+    );
+    if let Some(rpc) = rpc {
+        options.push(' ');
+        options.push_str(&rpc.options());
+    }
+    args.push("--downloader-args".into());
+    args.push(options.into());
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +458,7 @@ mod tests {
             ffmpeg: PathBuf::from("/t/bin/ffmpeg"),
             deno: Some(PathBuf::from("/t/deno")),
             cookies: None,
+            ..ToolPaths::default()
         }
     }
 
@@ -370,6 +474,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         }
     }
@@ -389,6 +494,44 @@ mod tests {
         best.video_format = None;
         best.audio_format = None;
         assert_eq!(best.format_selector(), "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b");
+    }
+
+    #[test]
+    fn a_numbered_track_is_asked_for_by_its_language() {
+        let selector = DownloadRequest::stream_selector;
+        assert_eq!(
+            selector("139-4", Some("de")),
+            "bestaudio[format_id^=139-][language=de]/139-4"
+        );
+        assert_eq!(
+            selector("251-23", Some(" en-US ")),
+            "bestaudio[format_id^=251-][language=en-US]/251-23"
+        );
+        assert_eq!(
+            selector("235-0", Some("en.desc")),
+            "bestaudio[format_id^=235-][language=en.desc]/235-0"
+        );
+        // A stream with a number of its own keeps it, said language or not:
+        // seen at every reading of the page.
+        assert_eq!(selector("140", Some("en")), "140");
+        assert_eq!(selector("140-drc", Some("en")), "140-drc");
+        assert_eq!(selector("bv*", None), "bv*");
+        // Nothing said of the language: the number is all there is.
+        assert_eq!(selector("139-4", None), "139-4");
+        assert_eq!(selector("139-4", Some("  ")), "139-4");
+
+        let mut dubbed = request(DownloadKind::Merged);
+        dubbed.audio_format = Some("139-4".into());
+        dubbed.audio_language = Some("de".into());
+        assert_eq!(
+            dubbed.format_selector(),
+            "137+bestaudio[format_id^=139-][language=de]/139-4"
+        );
+        dubbed.kind = DownloadKind::Audio;
+        assert_eq!(
+            dubbed.format_selector(),
+            "bestaudio[format_id^=139-][language=de]/139-4"
+        );
     }
 
     #[test]
@@ -501,6 +644,66 @@ mod tests {
     }
 
     #[test]
+    fn a_split_stream_goes_through_aria2c() {
+        let mut split = tools();
+        split.aria2c = Some(PathBuf::from("/t/aria2c"));
+        split.connections = 4;
+        // No size known: a fixed number of splits.
+        let args = strings(&request(DownloadKind::Merged).ytdlp_args(&split));
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(
+                "--downloader https:/t/aria2c --downloader http:/t/aria2c \
+                 --downloader-args aria2c:-x 4 -s 16 -k 1M "
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("--summary-interval=1"), "{joined}");
+        // 33 MiB in requests of about 4 MiB: 9 splits, of which 4 at a time.
+        let mut sized = request(DownloadKind::Merged);
+        sized.expected_size = 33 * 1024 * 1024;
+        let plain = "aria2c:-x 4 -s 9 -k 1M --summary-interval=1 --console-log-level=notice --max-tries=20 --retry-wait=2 --connect-timeout=15 --timeout=30 --auto-save-interval=1";
+        assert_eq!(
+            aria2_args(Path::new("/t/aria2c"), 4, sized.expected_size, None)[5],
+            plain
+        );
+        // The interface on: the same, and where aria2c will be listening.
+        let rpc = Endpoint::at(6801, "s3cret");
+        let with_rpc = aria2_args(Path::new("/t/aria2c"), 4, sized.expected_size, Some(&rpc))[5]
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            with_rpc,
+            format!("{plain} --enable-rpc --rpc-listen-all=false --rpc-listen-port=6801 --rpc-secret=s3cret")
+        );
+        // Never fewer splits than connections, and a cap for a huge file.
+        let huge = 1024 * 1024 * 1024 * 1024;
+        assert!(aria2_args(Path::new("/a"), 8, 1024 * 1024, None)[5]
+            .to_string_lossy()
+            .contains("-x 8 -s 8 "));
+        assert!(aria2_args(Path::new("/a"), 8, huge, None)[5]
+            .to_string_lossy()
+            .contains("-s 1024 "));
+        // One connection, or no aria2c: yt-dlp's own downloader.
+        for tools in [
+            tools(),
+            ToolPaths {
+                connections: 1,
+                ..split.clone()
+            },
+        ] {
+            let joined = strings(&request(DownloadKind::Merged).ytdlp_args(&tools)).join(" ");
+            assert!(!joined.contains("aria2c"), "{joined}");
+        }
+        // A trim is ffmpeg's, reading the stream itself.
+        let mut trimmed = request(DownloadKind::Merged);
+        trimmed.trim_start = Some(3.0);
+        let joined = strings(&trimmed.ytdlp_args(&split)).join(" ");
+        assert!(!joined.contains("aria2c"), "{joined}");
+        assert!(joined.contains("--downloader-args"), "{joined}");
+    }
+
+    #[test]
     fn partial_folder_has_a_fixed_short_name_whatever_the_job_name() {
         let mut long = request(DownloadKind::Merged);
         long.name = "x".repeat(150);
@@ -605,7 +808,28 @@ mod tests {
         let req = request(DownloadKind::Merged);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"kind\":\"merged\""));
+        assert!(
+            !json.contains("audioLanguage"),
+            "nothing said: nothing saved"
+        );
         let back: DownloadRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+        let mut req = request(DownloadKind::Audio);
+        req.audio_language = Some("pt-BR".into());
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"audioLanguage\":\"pt-BR\""), "{json}");
+        let back: DownloadRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+    }
+
+    #[test]
+    fn jobs_saved_before_the_language_was_kept_know_none() {
+        let mut json = serde_json::to_value(request(DownloadKind::Audio)).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .insert("audioLanguage".into(), serde_json::json!("de"));
+        json.as_object_mut().unwrap().remove("audioLanguage");
+        let old: DownloadRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(old.audio_language, None);
     }
 }

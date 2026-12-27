@@ -80,6 +80,18 @@ fn default_glass_tint() -> u8 {
     GLASS_TINT_DEFAULT
 }
 
+pub const CONNECTIONS_MAX: u8 = 16;
+/// What a stream is split over unless the user picks another count.
+pub const CONNECTIONS_DEFAULT: u8 = 4;
+
+fn default_connections() -> u8 {
+    CONNECTIONS_DEFAULT
+}
+
+pub fn normalize_connections(value: u8) -> u8 {
+    value.clamp(1, CONNECTIONS_MAX)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -95,6 +107,12 @@ pub struct AppConfig {
     /// Where yt-dlp gets YouTube sign-in cookies from. Unset: none are sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookies: Option<crate::cookies::CookieSource>,
+    /// Connections aria2c opens per stream; 1 is yt-dlp's own downloader.
+    #[serde(
+        default = "default_connections",
+        deserialize_with = "lenient_connections"
+    )]
+    pub connections: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolRecord>,
     /// How heavily the theme colour sits on the macOS window blur
@@ -124,6 +142,7 @@ impl Default for AppConfig {
             theme: None,
             auto_update: false,
             cookies: None,
+            connections: CONNECTIONS_DEFAULT,
             tools: BTreeMap::new(),
             glass_tint: GLASS_TINT_DEFAULT,
             embed: None,
@@ -184,6 +203,19 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
+}
+
+/// A hand-edited `connections` (0, 99, 4.5, "x") must not make the whole
+/// file unreadable: clamp a number, default anything else.
+fn lenient_connections<'de, D>(deserializer: D) -> std::result::Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_f64()
+        .map(|number| normalize_connections(number.clamp(0.0, 255.0).round() as u8))
+        .unwrap_or(CONNECTIONS_DEFAULT))
 }
 
 impl AppConfig {
@@ -306,6 +338,29 @@ mod tests {
         assert!(!back.embed());
         let unset = serde_json::to_string(&AppConfig::default()).unwrap();
         assert!(!unset.contains("embed"), "{unset}");
+    }
+
+    #[test]
+    fn connections_default_to_four_and_tolerate_odd_values() {
+        assert_eq!(CONNECTIONS_DEFAULT, 4);
+        assert_eq!(AppConfig::default().connections, CONNECTIONS_DEFAULT);
+        for (raw, want) in [
+            ("0", 1),
+            ("1", 1),
+            ("8", 8),
+            ("99", CONNECTIONS_MAX),
+            ("4.6", 5),
+            ("\"x\"", CONNECTIONS_DEFAULT),
+            ("null", CONNECTIONS_DEFAULT),
+        ] {
+            let parsed: AppConfig =
+                serde_json::from_str(&format!(r#"{{"connections":{raw},"theme":"ice"}}"#))
+                    .unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(parsed.connections, want, "{raw}");
+            assert_eq!(parsed.theme.as_deref(), Some("ice"), "other keys survive");
+        }
+        let json = serde_json::to_string(&AppConfig::default()).unwrap();
+        assert!(json.contains(r#""connections":4"#), "{json}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The external programs ytd drives: yt-dlp (extraction and download),
-//! ffmpeg/ffprobe (merge, mp3, trim) and deno (the JS runtime yt-dlp needs to
-//! solve YouTube's player).
+//! ffmpeg/ffprobe (merge, mp3, trim), deno (the JS runtime yt-dlp needs to
+//! solve YouTube's player) and aria2c (a stream split over connections).
 //!
 //! Lookup order: our `tools/` folder, then PATH. ffmpeg counts as missing
 //! until ytd has its own copy (`wants_own`), so every install trims and merges
@@ -9,7 +9,8 @@
 //! from their publishers' GitHub releases only: the download URL must sit
 //! under `https://github.com/<repo>/releases/download/`, the size is capped,
 //! and the SHA-256 from the release's checksum file must match before the
-//! file is moved into place.
+//! file is moved into place. aria2c's release carries no checksum file: its
+//! hash is pinned in the plan instead.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,16 +29,18 @@ pub enum Tool {
     YtDlp,
     Ffmpeg,
     Deno,
+    Aria2c,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::YtDlp, Tool::Ffmpeg, Tool::Deno];
+    pub const ALL: [Tool; 4] = [Tool::YtDlp, Tool::Ffmpeg, Tool::Deno, Tool::Aria2c];
 
     pub fn key(self) -> &'static str {
         match self {
             Tool::YtDlp => "yt-dlp",
             Tool::Ffmpeg => "ffmpeg",
             Tool::Deno => "deno",
+            Tool::Aria2c => "aria2c",
         }
     }
 
@@ -55,14 +58,19 @@ fn exe(stem: &str) -> String {
 }
 
 /// Where each tool is. `deno` is optional: without it yt-dlp still works for
-/// some formats, so ytd warns instead of refusing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// some formats, so ytd warns instead of refusing. So is `aria2c`: without it
+/// a stream is not split.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolPaths {
     pub ytdlp: PathBuf,
     pub ffmpeg: PathBuf,
     pub deno: Option<PathBuf>,
     /// YouTube sign-in for every yt-dlp call, when the user chose one.
     pub cookies: Option<crate::cookies::CookieSource>,
+    /// aria2c, which splits a stream over `connections`; `None`, or 1
+    /// connection: yt-dlp's own downloader.
+    pub aria2c: Option<PathBuf>,
+    pub connections: u8,
 }
 
 impl ToolPaths {
@@ -72,6 +80,15 @@ impl ToolPaths {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.ffmpeg.clone())
+    }
+
+    /// aria2c and the connections to give it, when a stream is split.
+    pub fn split(&self) -> Option<(PathBuf, u8)> {
+        let connections = self.connections;
+        self.aria2c
+            .clone()
+            .filter(|_| connections > 1)
+            .map(|path| (path, connections))
     }
 }
 
@@ -110,14 +127,22 @@ pub fn wants_own(tool: Tool) -> bool {
     tool == Tool::Ffmpeg && can_install(tool)
 }
 
+/// Whether a tool is in use on this machine: aria2c only while streams are
+/// split (`config.connections` above 1).
+fn in_use(tool: Tool) -> bool {
+    tool != Tool::Aria2c || config::load_config().connections > 1
+}
+
 /// Tools that are not installed anywhere we look, plus those ytd wants its
 /// own copy of and does not have yet.
 pub fn missing() -> Vec<Tool> {
     Tool::ALL
         .into_iter()
         .filter(|tool| {
-            let ours = config::tools_dir().join(tool.exe_name()).is_file();
-            !ours && (wants_own(*tool) || locate(*tool).is_none())
+            in_use(*tool) && {
+                let ours = config::tools_dir().join(tool.exe_name()).is_file();
+                !ours && (wants_own(*tool) || locate(*tool).is_none())
+            }
         })
         .collect()
 }
@@ -127,12 +152,17 @@ pub fn resolve() -> Result<ToolPaths> {
     let ytdlp = locate(Tool::YtDlp);
     let ffmpeg = locate(Tool::Ffmpeg);
     match (ytdlp, ffmpeg) {
-        (Some(ytdlp), Some(ffmpeg)) => Ok(ToolPaths {
-            ytdlp,
-            ffmpeg,
-            deno: locate(Tool::Deno),
-            cookies: config::load_config().cookies,
-        }),
+        (Some(ytdlp), Some(ffmpeg)) => {
+            let config = config::load_config();
+            Ok(ToolPaths {
+                ytdlp,
+                ffmpeg,
+                deno: locate(Tool::Deno),
+                cookies: config.cookies,
+                aria2c: locate(Tool::Aria2c),
+                connections: config.connections,
+            })
+        }
         (ytdlp, ffmpeg) => {
             let mut names = Vec::new();
             if ytdlp.is_none() {
@@ -167,6 +197,20 @@ enum Sums {
     Combined(&'static str),
     /// `<asset>.sha256sum` beside the asset.
     Sidecar,
+    /// The release has no checksum file: the hash of this exact asset,
+    /// taken from it once, is in the plan.
+    Pinned(&'static str),
+}
+
+impl Sums {
+    /// The checksum file to fetch, when the release has one.
+    fn file(&self, asset: &str) -> Option<String> {
+        match self {
+            Sums::Combined(name) => Some(name.to_string()),
+            Sums::Sidecar => Some(format!("{asset}.sha256sum")),
+            Sums::Pinned(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +307,36 @@ fn plan_for(tool: Tool, os: &str, arch: &str) -> Option<Plan> {
                 archive: Archive::Zip,
                 members: vec![exe_for(os, "deno")],
                 max_bytes: 300 * MB,
+            })
+        }
+        // aria2c 1.37.0 as a static build: musl on Linux, MinGW on Windows,
+        // one binary per zip. The release carries no checksum file, so each
+        // hash was taken from the release of 2026-05-10 and is pinned here.
+        // There is no macOS build: macOS keeps yt-dlp's own downloader.
+        Tool::Aria2c => {
+            let (asset, sum) = match (os, arm) {
+                ("linux", false) => (
+                    "aria2-x86_64-linux-musl_static.zip",
+                    "e0a09b12ef67f35f8a8e4fdddbec851d235b7c31da549d0578bff459032b499a",
+                ),
+                ("linux", true) => (
+                    "aria2-aarch64-linux-musl_static.zip",
+                    "0c681a89a40e0f82d1f5137608e86257eb0af201459c002941ea098f2b8c26b6",
+                ),
+                ("windows", false) => (
+                    "aria2-x86_64-w64-mingw32_static.zip",
+                    "6b855b19b79c2d78c4d5fd68fca0fdcbe6ef7e8a78e087605fb9de0003fbab31",
+                ),
+                _ => return None,
+            };
+            Some(Plan {
+                repo: "abcfy2/aria2-static-build",
+                tag: Some("1.37.0"),
+                asset: asset.to_string(),
+                sums: Sums::Pinned(sum),
+                archive: Archive::Zip,
+                members: vec![exe_for(os, "aria2c")],
+                max_bytes: 20 * MB,
             })
         }
     }
@@ -560,8 +634,10 @@ pub fn managed() -> Vec<Tool> {
     Tool::ALL
         .into_iter()
         .filter(|tool| {
-            let ours = config::tools_dir().join(tool.exe_name()).is_file();
-            (ours || wants_own(*tool) || locate(*tool).is_none()) && can_install(*tool)
+            in_use(*tool) && {
+                let ours = config::tools_dir().join(tool.exe_name()).is_file();
+                (ours || wants_own(*tool) || locate(*tool).is_none()) && can_install(*tool)
+            }
         })
         .collect()
 }
@@ -659,18 +735,22 @@ async fn install_once(
         .ok_or_else(|| missing(&plan.asset))?
         .to_string();
     pinned(github, plan.repo, &asset_url)?;
-    let sums_name = match &plan.sums {
-        Sums::Combined(name) => name.to_string(),
-        Sums::Sidecar => format!("{}.sha256sum", plan.asset),
+    let expected = match (&plan.sums, plan.sums.file(&plan.asset)) {
+        (Sums::Pinned(hash), _) => hash.to_string(),
+        (_, Some(sums_name)) => {
+            let sums_url = release
+                .asset_url(&sums_name)
+                .ok_or_else(|| missing(&sums_name))?
+                .to_string();
+            pinned(github, plan.repo, &sums_url)?;
+            let sums = fetch_text(client, &sums_url, MB).await?;
+            parse_sums(&sums, &plan.asset).ok_or_else(|| {
+                Republishing(format!("no checksum for {} in {sums_name}", plan.asset))
+            })?
+        }
+        // Only a pinned plan has no checksum file.
+        (_, None) => bail!("no checksum for {}", plan.asset),
     };
-    let sums_url = release
-        .asset_url(&sums_name)
-        .ok_or_else(|| missing(&sums_name))?
-        .to_string();
-    pinned(github, plan.repo, &sums_url)?;
-    let sums = fetch_text(client, &sums_url, MB).await?;
-    let expected = parse_sums(&sums, &plan.asset)
-        .ok_or_else(|| Republishing(format!("no checksum for {} in {sums_name}", plan.asset)))?;
 
     tokio::fs::create_dir_all(dir)
         .await
@@ -1015,6 +1095,21 @@ mod tests {
         let deno = plan_for(Tool::Deno, "windows", "x86_64").unwrap();
         assert_eq!(deno.asset, "deno-x86_64-pc-windows-msvc.zip");
         assert_eq!(deno.members, vec!["deno.exe".to_string()]);
+        // aria2c: one static build per platform, its hash pinned, no macOS.
+        for (os, arch, asset) in [
+            ("linux", "x86_64", "aria2-x86_64-linux-musl_static.zip"),
+            ("linux", "aarch64", "aria2-aarch64-linux-musl_static.zip"),
+            ("windows", "x86_64", "aria2-x86_64-w64-mingw32_static.zip"),
+        ] {
+            let plan = plan_for(Tool::Aria2c, os, arch).unwrap();
+            assert_eq!(plan.repo, "abcfy2/aria2-static-build");
+            assert_eq!(plan.asset, asset);
+            assert_eq!(plan.release_path(), "tags/1.37.0");
+            assert!(matches!(plan.sums, Sums::Pinned(hash) if is_sha256(hash)));
+            assert_eq!(plan.archive, Archive::Zip);
+        }
+        assert!(plan_for(Tool::Aria2c, "macos", "aarch64").is_none());
+        assert!(plan_for(Tool::Aria2c, "windows", "aarch64").is_none());
     }
 
     #[test]
@@ -1346,6 +1441,67 @@ mod tests {
     }
 
     /// The macOS plan as published by danted4/ffmpeg-macos: a zip holding
+    /// aria2c's release has no checksum file: the plan's pinned hash is
+    /// checked against the zip, and nothing else is fetched.
+    #[tokio::test]
+    async fn installs_aria2c_from_a_pinned_hash() {
+        let mut zip_bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            writer
+                .start_file("aria2c", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"aria2-static").unwrap();
+            writer.finish().unwrap();
+        }
+        let plan = plan_for(Tool::Aria2c, "linux", "x86_64").unwrap();
+        let repo = plan.repo;
+        let asset = plan.asset.clone();
+        let serve_it = || async {
+            let mut routes = HashMap::new();
+            routes.insert(
+                format!("/{repo}/releases/download/1.37.0/{asset}"),
+                zip_bytes.clone(),
+            );
+            let base =
+                serve_with_release(routes, repo, "tags/1.37.0", "1.37.0", &[asset.as_str()]).await;
+            Github {
+                api: base.clone(),
+                web: base,
+            }
+        };
+        let client = http_client().unwrap();
+        // Another file's hash: nothing is installed.
+        let dir = tempfile::tempdir().unwrap();
+        let plan = Plan {
+            sums: Sums::Pinned("0000000000000000000000000000000000000000000000000000000000000000"),
+            ..plan
+        };
+        let github = serve_it().await;
+        assert!(
+            install_once(&client, &github, &plan, dir.path(), &ProgressHandle::Hidden)
+                .await
+                .is_err()
+        );
+        assert!(!dir.path().join("aria2c").exists());
+        // The zip's own hash: installed, no checksum file asked for.
+        let hash: &'static str = Box::leak(sha_hex(&zip_bytes).into_boxed_str());
+        let plan = Plan {
+            sums: Sums::Pinned(hash),
+            ..plan
+        };
+        let github = serve_it().await;
+        let version = install_with(&client, &github, &plan, dir.path(), &ProgressHandle::Hidden)
+            .await
+            .unwrap();
+        // A tagged release's version is its publish date.
+        assert_eq!(version, "2026-11-24");
+        assert_eq!(
+            std::fs::read(dir.path().join("aria2c")).unwrap(),
+            b"aria2-static"
+        );
+    }
+
     /// ffmpeg and ffprobe at its root, and one SHA256SUMS for the release.
     #[tokio::test]
     async fn installs_macos_ffmpeg_from_combined_sums() {
@@ -1508,8 +1664,7 @@ mod tests {
     #[tokio::test]
     async fn update_tools_skips_tools_at_the_latest_release() {
         let _env = crate::config::test_env::temp_config();
-        // All three in ytd's own folder, so PATH on the test machine does
-        // not matter.
+        // All in ytd's own folder, so PATH on the test machine does not matter.
         let dir = config::tools_dir();
         std::fs::create_dir_all(&dir).unwrap();
         for tool in Tool::ALL {
@@ -1528,6 +1683,7 @@ mod tests {
         let (listener, base) = bind().await;
         let routes = Tool::ALL
             .into_iter()
+            .filter(|tool| can_install(*tool))
             .map(|tool| {
                 let plan = plan(tool).unwrap();
                 (
@@ -1545,8 +1701,13 @@ mod tests {
         let wanted = needing_update_with(&http_client().unwrap(), &github)
             .await
             .unwrap();
-        // yt-dlp is at v2; ffmpeg is behind; deno has no recorded version.
-        assert_eq!(wanted, vec![Tool::Ffmpeg, Tool::Deno]);
+        // yt-dlp is at v2; ffmpeg is behind; deno has no recorded version;
+        // aria2c neither, where ytd can install it.
+        let mut expected = vec![Tool::Ffmpeg, Tool::Deno];
+        if can_install(Tool::Aria2c) {
+            expected.push(Tool::Aria2c);
+        }
+        assert_eq!(wanted, expected);
     }
 
     /// A missing ffprobe re-installs ffmpeg even at the latest release, and
@@ -1558,17 +1719,25 @@ mod tests {
         let dir = config::tools_dir();
         std::fs::create_dir_all(&dir).unwrap();
         for tool in Tool::ALL {
-            for member in plan(tool).unwrap().members {
-                std::fs::write(dir.join(member), b"bin").unwrap();
+            if let Some(plan) = plan(tool) {
+                for member in plan.members {
+                    std::fs::write(dir.join(member), b"bin").unwrap();
+                }
             }
         }
         std::fs::remove_file(dir.join(exe_for(std::env::consts::OS, "ffprobe"))).unwrap();
         config::edit_config(|cfg| {
             for tool in Tool::ALL {
+                // A tagged release's version is its publish date.
+                let version = if tool == Tool::Aria2c {
+                    "2026-11-24"
+                } else {
+                    "v2"
+                };
                 cfg.tools.insert(
                     tool.key().into(),
                     ToolRecord {
-                        version: "v2".into(),
+                        version: version.into(),
                         installed_at: "2026-11-27".into(),
                     },
                 );
@@ -1578,8 +1747,9 @@ mod tests {
 
         let (listener, base) = bind().await;
         // No route for yt-dlp's repo: its lookup gets a 404.
-        let routes = [Tool::Ffmpeg, Tool::Deno]
+        let routes = [Tool::Ffmpeg, Tool::Deno, Tool::Aria2c]
             .into_iter()
+            .filter(|tool| can_install(*tool))
             .map(|tool| {
                 let plan = plan(tool).unwrap();
                 (

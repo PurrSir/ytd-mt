@@ -99,6 +99,17 @@ pub struct JobSnapshot {
     output: Mutex<Option<PathBuf>>,
     /// Said next to a finished job ("saved without cover").
     note: Mutex<Option<String>>,
+    /// Connections at work on the stream, and the speed of each, as aria2c
+    /// reports them through its interface (see `aria2`).
+    pub connections: AtomicU32,
+    /// How many connections a stream may be split over (the setting); 0
+    /// when not said.
+    pub max_connections: AtomicU32,
+    connection_speeds: Mutex<Vec<u64>>,
+    /// The connections aria2c opened again because one broke.
+    pub reconnects: AtomicU32,
+    /// Which pieces of the stream are in, while it is split over connections.
+    pieces: Mutex<Option<crate::aria2::PieceMap>>,
     /// What the job is doing this moment, beyond its status: why yt-dlp is
     /// about to run again. Shown while it waits, never saved.
     detail: Mutex<Option<String>>,
@@ -123,6 +134,11 @@ impl Default for JobSnapshot {
             output: Mutex::new(None),
             note: Mutex::new(None),
             detail: Mutex::new(None),
+            connections: AtomicU32::new(0),
+            max_connections: AtomicU32::new(0),
+            connection_speeds: Mutex::new(Vec::new()),
+            reconnects: AtomicU32::new(0),
+            pieces: Mutex::new(None),
         }
     }
 }
@@ -172,6 +188,35 @@ impl JobSnapshot {
         *lock(&self.output) = path;
     }
 
+    pub fn set_pieces(&self, pieces: Option<crate::aria2::PieceMap>) {
+        *lock(&self.pieces) = pieces;
+    }
+
+    pub fn pieces(&self) -> Option<crate::aria2::PieceMap> {
+        lock(&self.pieces).clone()
+    }
+
+    pub fn set_connection_speeds(&self, speeds: Vec<u64>) {
+        *lock(&self.connection_speeds) = speeds;
+    }
+
+    pub fn connection_speeds(&self) -> Vec<u64> {
+        lock(&self.connection_speeds).clone()
+    }
+
+    pub fn set_connections(&self, connections: u32) {
+        self.connections.store(connections, Ordering::Relaxed);
+    }
+
+    pub fn set_max_connections(&self, max: u32) {
+        self.max_connections.store(max, Ordering::Relaxed);
+    }
+
+    /// One more connection aria2c had to open again.
+    pub fn add_reconnect(&self) {
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_error(&self, error: impl Into<String>) {
         *lock(&self.error) = Some(error.into());
         self.speed.store(0, Ordering::Relaxed);
@@ -186,6 +231,7 @@ impl JobSnapshot {
         }
         self.speed.store(0, Ordering::Relaxed);
         self.eta.store(0, Ordering::Relaxed);
+        self.set_connection_speeds(Vec::new());
         self.finished.store(true, Ordering::Relaxed);
         self.set_status(DONE);
     }
@@ -203,6 +249,7 @@ impl JobSnapshot {
         if paused {
             self.speed.store(0, Ordering::Relaxed);
             self.eta.store(u64::MAX, Ordering::Relaxed);
+            self.set_connection_speeds(Vec::new());
         }
     }
 
@@ -432,6 +479,38 @@ impl ProgressHandle {
         }
     }
 
+    /// What aria2c tells about the stream it fetches (see `aria2`): only
+    /// the GUI shows it.
+    pub fn set_pieces(&self, pieces: Option<crate::aria2::PieceMap>) {
+        if let Some(snapshot) = self.snapshot() {
+            snapshot.set_pieces(pieces);
+        }
+    }
+
+    pub fn set_connections(&self, connections: u32) {
+        if let Some(snapshot) = self.snapshot() {
+            snapshot.set_connections(connections);
+        }
+    }
+
+    pub fn set_max_connections(&self, max: u32) {
+        if let Some(snapshot) = self.snapshot() {
+            snapshot.set_max_connections(max);
+        }
+    }
+
+    pub fn set_connection_speeds(&self, speeds: Vec<u64>) {
+        if let Some(snapshot) = self.snapshot() {
+            snapshot.set_connection_speeds(speeds);
+        }
+    }
+
+    pub fn add_reconnect(&self) {
+        if let Some(snapshot) = self.snapshot() {
+            snapshot.add_reconnect();
+        }
+    }
+
     /// A download starting over (a retry): back to "starting" with an
     /// empty bar.
     pub fn restart_bar(&self) {
@@ -528,25 +607,48 @@ pub fn format_speed(bytes_per_sec: f64) -> String {
     format!("{}/s", format_size(bytes_per_sec.max(0.0) as u64))
 }
 
+fn eta_unit(n: u64, unit: &str) -> String {
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
+}
+
 /// Largest unit only: `3 minutes`, `12 seconds`, `N/A`.
 pub fn format_eta(eta: Option<Duration>) -> String {
     let Some(eta) = eta else {
         return "N/A".to_string();
     };
     let secs = eta.as_secs();
-    let plural = |n: u64, unit: &str| {
-        if n == 1 {
-            format!("1 {unit}")
-        } else {
-            format!("{n} {unit}s")
-        }
-    };
     if secs >= 3600 {
-        plural(secs / 3600, "hour")
+        eta_unit(secs / 3600, "hour")
     } else if secs >= 60 {
-        plural(secs / 60, "minute")
+        eta_unit(secs / 60, "minute")
     } else {
-        plural(secs, "second")
+        eta_unit(secs, "second")
+    }
+}
+
+/// Two units, for a download's time left: `52 seconds`, `1 minute 52 seconds`,
+/// `1 hour 23 minutes`, `N/A`.
+pub fn format_eta_fine(eta: Option<Duration>) -> String {
+    let Some(secs) = eta.map(|eta| eta.as_secs()) else {
+        return "N/A".to_string();
+    };
+    let (hours, minutes, seconds) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    match (hours, minutes, seconds) {
+        (0, 0, seconds) => eta_unit(seconds, "second"),
+        (0, minutes, seconds) => format!(
+            "{} {}",
+            eta_unit(minutes, "minute"),
+            eta_unit(seconds, "second")
+        ),
+        (hours, minutes, _) => format!(
+            "{} {}",
+            eta_unit(hours, "hour"),
+            eta_unit(minutes, "minute")
+        ),
     }
 }
 
@@ -563,6 +665,50 @@ mod tests {
         assert_eq!(format_eta(Some(Duration::from_secs(1))), "1 second");
         assert_eq!(format_eta(Some(Duration::from_secs(190))), "3 minutes");
         assert_eq!(format_eta(Some(Duration::from_secs(7300))), "2 hours");
+        assert_eq!(format_eta_fine(None), "N/A");
+        assert_eq!(format_eta_fine(Some(Duration::from_secs(52))), "52 seconds");
+        assert_eq!(
+            format_eta_fine(Some(Duration::from_secs(112))),
+            "1 minute 52 seconds"
+        );
+        assert_eq!(
+            format_eta_fine(Some(Duration::from_secs(60))),
+            "1 minute 0 seconds"
+        );
+        assert_eq!(
+            format_eta_fine(Some(Duration::from_secs(4980))),
+            "1 hour 23 minutes"
+        );
+        assert_eq!(
+            format_eta_fine(Some(Duration::from_secs(7300))),
+            "2 hours 1 minute"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_what_aria2c_says_about_the_connections() {
+        let snap = JobSnapshot::default();
+        assert!(snap.pieces().is_none());
+        assert!(snap.connection_speeds().is_empty());
+        let map = crate::aria2::PieceMap::new(vec![0xf0], 8, 1);
+        snap.set_pieces(Some(map.clone()));
+        snap.set_connection_speeds(vec![10, 20]);
+        snap.add_reconnect();
+        snap.add_reconnect();
+        snap.connections.store(2, Ordering::Relaxed);
+        snap.set_max_connections(4);
+        assert_eq!(snap.pieces(), Some(map));
+        assert_eq!(snap.connection_speeds(), [10, 20]);
+        assert_eq!(snap.reconnects.load(Ordering::Relaxed), 2);
+        assert_eq!(snap.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(snap.max_connections.load(Ordering::Relaxed), 4);
+        // Paused, the per-connection speeds are gone; the map stays: it is
+        // what is on disk.
+        snap.set_paused(true);
+        assert!(snap.connection_speeds().is_empty());
+        assert!(snap.pieces().is_some());
+        snap.set_pieces(None);
+        assert!(snap.pieces().is_none());
     }
 
     #[test]

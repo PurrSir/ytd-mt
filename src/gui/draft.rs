@@ -107,12 +107,16 @@ impl Draft {
             .flatten()
             .filter_map(|id| self.info.format(id).and_then(|f| f.size()))
             .sum();
+        let audio_language =
+            self.info
+                .sound_language(self.kind, video.as_deref(), audio.as_deref());
         Ok(DownloadRequest {
             url: self.url.clone(),
             title: self.info.title.clone(),
             kind: self.kind,
             video_format: video,
             audio_format: audio,
+            audio_language,
             name: clean_name(&self.name, self.ext().as_deref()),
             dir: dir.to_path_buf(),
             trim_start: trim.start,
@@ -198,6 +202,20 @@ fn draft_ui(
                 }
                 if !meta.is_empty() {
                     ui.label(RichText::new(meta.join(" · ")).color(palette.dim));
+                }
+                // What language the sound is in: where a video has several
+                // tracks, the audio choice below is a choice between them.
+                let tracks = draft.info.sound_tracks();
+                let line = if tracks.is_empty() {
+                    draft
+                        .info
+                        .language_name()
+                        .map(|name| format!("language: {name}"))
+                } else {
+                    Some(format!("audio: {}", tracks.join(" · ")))
+                };
+                if let Some(line) = line {
+                    ui.label(RichText::new(line).color(palette.dim));
                 }
                 // The link this tile is for: the box above empties once it
                 // shows. Long links keep both ends, cut to the width there
@@ -384,13 +402,14 @@ fn format_combo(
         .unwrap_or_else(|| "choose…".into());
     // The list opens over the window glass: give it a solid fill so the
     // rows behind it do not show through (torrenter's solid_popup_below).
+    // Wide enough for a label to end with its language and size.
     ui.scope(|ui| {
         let solid = Color32::from_rgb(palette.row.r(), palette.row.g(), palette.row.b());
         ui.visuals_mut().window_fill = solid;
         ui.visuals_mut().panel_fill = solid;
         egui::ComboBox::from_id_salt(id)
             .selected_text(current)
-            .width(ui.available_width().min(420.0))
+            .width(ui.available_width().min(560.0))
             .show_ui(ui, |ui| {
                 for format in choices {
                     let chosen = selected.as_deref() == Some(format.format_id.as_str());
@@ -876,5 +895,123 @@ mod tests {
         assert_eq!(first_link("ftp://example.com/file"), None);
         assert_eq!(first_link("https://"), None);
         assert_eq!(first_link(""), None);
+    }
+
+    /// A video YouTube dubbed, as yt-dlp lists it: the original track first.
+    fn dubbed() -> VideoInfo {
+        serde_json::from_str(
+            r#"{
+                "id": "d", "title": "D", "uploader": "U", "duration": 61,
+                "formats": [
+                    {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080},
+                    {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5, "language": "en", "language_preference": 10, "format_note": "medium, (original)"},
+                    {"format_id": "233", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 256.0, "language": "de", "language_preference": -1, "format_note": "German (dubbed)"}
+                ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    /// The card as drawn off screen: every text it lays out.
+    fn drawn(draft: &mut Draft) -> String {
+        let palette = theme(ThemeId::Amber);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 520.0),
+            )),
+            ..Default::default()
+        };
+        let output = egui::Context::default().run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draft_ui(ui, draft, palette, Path::new("/tmp/ytd"), false);
+                });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_card_says_what_language_the_sound_is_in() {
+        let mut draft = Draft::new("https://example.com/d".into(), 1, dubbed());
+        // The original is the audio chosen until another track is picked,
+        // whatever a dub's bitrate is, and it is what the job says.
+        assert_eq!(draft.audio.as_deref(), Some("140"));
+        let request = draft.request(Path::new("/tmp/ytd"), false).unwrap();
+        assert_eq!(request.audio_language.as_deref(), Some("en"));
+        let texts = drawn(&mut draft);
+        assert!(
+            texts.contains("audio: English (original) · German (dubbed)"),
+            "{texts}"
+        );
+        assert!(
+            texts.contains("130 kbps · m4a · mp4a · English (original)"),
+            "the audio choice names the track: {texts}"
+        );
+        // A dub picked: it is what the job says.
+        draft.audio = Some("233".into());
+        let request = draft.request(Path::new("/tmp/ytd"), false).unwrap();
+        assert_eq!(request.audio_language.as_deref(), Some("de"));
+        // Without sound a job has no language to name, while the card still
+        // tells what the video's sound is.
+        draft.kind = DownloadKind::Video;
+        draft.reset_formats();
+        let request = draft.request(Path::new("/tmp/ytd"), false).unwrap();
+        assert_eq!(request.audio_language, None);
+        assert!(drawn(&mut draft).contains("audio: English (original) · German (dubbed)"));
+    }
+
+    #[test]
+    fn a_card_falls_back_on_the_videos_own_language() {
+        let only_page: VideoInfo = serde_json::from_str(
+            r#"{
+                "id": "p", "title": "P", "language": "pt-BR",
+                "formats": [
+                    {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080},
+                    {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.5}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut draft = Draft::new("https://example.com/p".into(), 1, only_page);
+        assert_eq!(
+            draft
+                .request(Path::new("/tmp/ytd"), false)
+                .unwrap()
+                .audio_language
+                .as_deref(),
+            Some("pt-BR")
+        );
+        let texts = drawn(&mut draft);
+        assert!(texts.contains("language: Brazilian Portuguese"), "{texts}");
+        assert!(!texts.contains("audio: "), "{texts}");
+
+        // Said by nobody: the card claims nothing.
+        let mut mute = dubbed();
+        for format in &mut mute.formats {
+            format.language = None;
+        }
+        let mut draft = Draft::new("https://example.com/m".into(), 1, mute);
+        let texts = drawn(&mut draft);
+        assert!(
+            !texts.contains("audio: ") && !texts.contains("language: "),
+            "{texts}"
+        );
+        assert_eq!(
+            draft
+                .request(Path::new("/tmp/ytd"), false)
+                .unwrap()
+                .audio_language,
+            None
+        );
     }
 }

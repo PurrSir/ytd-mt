@@ -537,6 +537,7 @@ mod tests {
             trim_start: None,
             trim_end: None,
             expected_size: 0,
+            audio_language: None,
             embed: false,
         }
     }
@@ -547,6 +548,7 @@ mod tests {
             ffmpeg: dir.join("ffmpeg"),
             deno: None,
             cookies: None,
+            ..ToolPaths::default()
         }
     }
 

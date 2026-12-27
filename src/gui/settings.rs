@@ -1,5 +1,8 @@
 use super::*;
 
+/// Connections per stream offered in the settings.
+const CONNECTION_CHOICES: [u8; 5] = [1, 2, 4, 8, 16];
+
 /// One line of the updates tab's tool list.
 pub(super) struct ToolRow {
     pub(super) key: &'static str,
@@ -515,6 +518,31 @@ impl GuiApp {
             self.session.set_max_downloads(max);
             self.save_config(move |cfg| cfg.max_downloads = Some(max));
         }
+        let mut picked_connections = None;
+        setting_card(
+            ui,
+            card_fill(palette.row),
+            palette,
+            (
+                "connections per download",
+                "each stream is fetched with aria2c over this many connections at once; 1 is yt-dlp's own downloader. Helps on a link that drops or slows each connection",
+            ),
+            240.0,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // right-to-left: listed in reverse so they read 1 to max
+                for count in CONNECTION_CHOICES.iter().rev() {
+                    let on = self.connections == *count;
+                    if route_chip(ui, &count.to_string(), on, palette).clicked() && !on {
+                        picked_connections = Some(*count);
+                    }
+                }
+            },
+        );
+        if let Some(count) = picked_connections {
+            self.set_connections(count);
+        }
         let mut toggle = false;
         setting_card(
             ui,
@@ -588,7 +616,7 @@ impl GuiApp {
             palette,
             (
                 "auto-update",
-                "update ytd and its tools (yt-dlp, ffmpeg, deno) from GitHub Releases (same switch as the header)",
+                "update ytd and its tools (yt-dlp, ffmpeg, deno, aria2c) from GitHub Releases (same switch as the header)",
             ),
             SWITCH_CONTROL_W,
             egui::Layout::right_to_left(egui::Align::Center),
