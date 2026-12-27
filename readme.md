@@ -1,5 +1,7 @@
 # ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
+**English** | [Русский](readme.ru.md)
+
 **Desktop video downloader with a GUI you can set up and a CLI**, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org). Paste a link, see a preview, pick what you want, and follow the download queue.
 
 ![ytd-gui-mt in the amber theme: the queue with a film's video fetched over four connections, each with its speed, above its finished sound track](docs/queue-mt.png)
@@ -74,7 +76,20 @@ Screenshots use Blender Studio's open movies (Creative Commons).
 
 ## Getting this fork
 
-There are no release files: build it from source (Rust 1.85 or newer; on Linux the GUI needs GTK 3, see [Build from source](#build-from-source)):
+**Linux, x86_64.** The [latest release](https://github.com/PurrSir/ytd-mt/releases/latest) has the compiled programs:
+
+| File | What it is |
+|---|---|
+| `ytd-mt_4.1.12-mt_amd64.deb` | both programs and a menu entry, for Debian and Ubuntu: `sudo apt install ./ytd-mt_4.1.12-mt_amd64.deb` brings in the libraries the GUI needs as well |
+| `ytd-mt-4.1.12-mt-linux-x86_64.tar.gz` | the same two programs, the menu entry and `install.sh`, which copies them into `~/.local` for you, for any other distribution |
+| `ytd-mt`, `ytd-gui-mt` | the programs one by one |
+| `SHA256SUMS` | the checksums of all of these |
+
+**What it runs on.** Linux on x86_64 with glibc 2.35 or newer (the CLI alone manages with 2.34): Ubuntu 22.04 and later, Linux Mint 21 and later, Debian 12 and later, Fedora 36 and later, and the rolling distributions. It does not run on Ubuntu 20.04, Debian 11, RHEL 8 or anything older, on 32-bit and ARM machines, on Alpine, macOS or Windows. It was built and tried on Ubuntu 24.04, and the CLI was also started with the libc of Ubuntu 22.04. On a glibc older than 2.39 the system prints one line at every start about a weak version `GLIBC_2.39` not found; it does no harm. The GUI needs OpenGL and a few X libraries (`libgl1`, `libegl1`, `libx11-6`, `libx11-xcb1`, `libxi6`, `libxcursor1`, `libxrender1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, `libwayland-egl1`), which every desktop has.
+
+The packages hold the two programs only: on first run ytd-mt downloads yt-dlp, ffmpeg, deno and aria2c itself, each checked against its publisher's checksums, as the original does.
+
+**Another system, or an older distribution:** build it from source (Rust 1.85 or newer; on Linux the GUI needs GTK 3, see [Build from source](#build-from-source)):
 
 ```bash
 git clone --branch multi-thread https://github.com/PurrSir/ytd-mt.git
