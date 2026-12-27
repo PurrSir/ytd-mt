@@ -1,6 +1,6 @@
-# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-**English** | [Русский](readme.ru.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
+[English](readme.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Русский](readme.ru.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | **Bahasa Indonesia**
 
 **Pengunduh video desktop dengan antarmuka grafis (GUI) yang dapat Anda atur dan antarmuka baris perintah (CLI)**, dibangun di atas [yt-dlp](https://github.com/yt-dlp/yt-dlp) dan [ffmpeg](https://ffmpeg.org). Tempel tautan, lihat pratinjau, pilih yang Anda inginkan, lalu pantau antrean unduhannya.
 
@@ -102,12 +102,12 @@ Program hasilnya adalah `target/release/ytd-mt` dan `target/release/ytd-gui-mt`.
 
 Cabang-cabang fork ini: `multi-thread` adalah build ini; `fixes` adalah program asli dengan nama aslinya sendiri, ditambah apa yang dijelaskan di bagian [Unduhan yang tetap berhasil meski koneksi buruk](#unduhan-yang-tetap-berhasil-meski-koneksi-buruk) dan [Hal-hal kecil](#hal-hal-kecil); `main` mengikuti versi asli.
 
-## Readme asli
+## Manual paket dasar ytd
 
 | Platform&nbsp;/&nbsp;sistem | Cara mendapatkan | Catatan |
 |---|---|---|
-| <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [Rilis](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (GUI), `ytd-x86_64-pc-windows-msvc.exe` (CLI) | Windows 10/11, x64 |
-| <img src="docs/os-macos.svg" alt="macOS" width="22" height="22" align="absmiddle">&nbsp;**[macOS](#macos)** | [Rilis](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (GUI), `ytd-<arch>-apple-darwin` (CLI); `aarch64` atau `x86_64` | Apple silicon dan Intel |
+| **[Windows](#windows)** | [Rilis](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (GUI), `ytd-x86_64-pc-windows-msvc.exe` (CLI) | Windows 10/11, x64 |
+| **[macOS](#macos)** | [Rilis](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (GUI), `ytd-<arch>-apple-darwin` (CLI); `aarch64` atau `x86_64` | Apple silicon dan Intel |
 | <img src="docs/os-linux.svg" alt="Linux" width="22" height="22" align="absmiddle">&nbsp;**[Linux](#linux)** | [Rilis](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-unknown-linux-gnu` (GUI), `ytd-x86_64-unknown-linux-gnu` (CLI) | x64; GUI membutuhkan GTK&nbsp;3 |
 
 **ytd gui**
@@ -369,7 +369,3 @@ ytd tidak berafiliasi dengan YouTube, Google, yt-dlp, FFmpeg, atau Deno. Program
 ## Lisensi
 
 [ISC](LICENSE)
-
-## Riwayat bintang
-
-[![Grafik riwayat bintang](https://api.star-history.com/svg?repos=danted4/ytd&type=Date)](https://star-history.com/#danted4/ytd&Date)

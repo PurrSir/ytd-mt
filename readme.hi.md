@@ -1,6 +1,6 @@
-# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-**English** | [Русский](readme.ru.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
+[English](readme.md) | [中文（简体）](readme.zh-CN.md) | **हिन्दी** | [Русский](readme.ru.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
 
 **डेस्कटॉप वीडियो डाउनलोडर, जिसमें अपने हिसाब से सेट करने लायक GUI और CLI है**, जो [yt-dlp](https://github.com/yt-dlp/yt-dlp) और [ffmpeg](https://ffmpeg.org) पर बना है। लिंक पेस्ट करें, प्रीव्यू देखें, चुनें कि आपको क्या चाहिए, और डाउनलोड की कतार पर नज़र रखें।
 
@@ -102,12 +102,12 @@ cargo build --release --locked --features gui --bin ytd-gui-mt
 
 फ़ोर्क की ब्रांच: `multi-thread` यही बिल्ड है; `fixes` मूल प्रोग्राम है, अपने ही नामों के साथ, जिसमें वह सब है जिसके बारे में [खराब नेटवर्क पर भी पूरा होने वाला डाउनलोड](#खराब-नेटवर्क-पर-भी-पूरा-होने-वाला-डाउनलोड) और [छोटी-मोटी बातें](#छोटी-मोटी-बातें) में बताया गया है; `main` मूल को फ़ॉलो करती है।
 
-## मूल readme
+## ytd बेस पैकेज का मैनुअल
 
 | प्लेटफ़ॉर्म&nbsp;/&nbsp;सिस्टम | कैसे पाएँ | टिप्पणियाँ |
 |---|---|---|
-| <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [रिलीज़](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (GUI), `ytd-x86_64-pc-windows-msvc.exe` (CLI) | Windows 10/11, x64 |
-| <img src="docs/os-macos.svg" alt="macOS" width="22" height="22" align="absmiddle">&nbsp;**[macOS](#macos)** | [रिलीज़](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (GUI), `ytd-<arch>-apple-darwin` (CLI); `aarch64` या `x86_64` | Apple silicon और Intel |
+| **[Windows](#windows)** | [रिलीज़](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (GUI), `ytd-x86_64-pc-windows-msvc.exe` (CLI) | Windows 10/11, x64 |
+| **[macOS](#macos)** | [रिलीज़](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (GUI), `ytd-<arch>-apple-darwin` (CLI); `aarch64` या `x86_64` | Apple silicon और Intel |
 | <img src="docs/os-linux.svg" alt="Linux" width="22" height="22" align="absmiddle">&nbsp;**[Linux](#linux)** | [रिलीज़](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-unknown-linux-gnu` (GUI), `ytd-x86_64-unknown-linux-gnu` (CLI) | x64; GUI को GTK&nbsp;3 चाहिए |
 
 **ytd GUI**
@@ -369,7 +369,3 @@ ytd का YouTube, Google, yt-dlp, FFmpeg या Deno से कोई सं�
 ## लाइसेंस
 
 [ISC](LICENSE)
-
-## स्टार इतिहास
-
-[![स्टार इतिहास चार्ट](https://api.star-history.com/svg?repos=danted4/ytd&type=Date)](https://star-history.com/#danted4/ytd&Date)

@@ -1,6 +1,6 @@
-# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-**English** | [Русский](readme.ru.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
+[English](readme.md) | **中文（简体）** | [हिन्दी](readme.hi.md) | [Русский](readme.ru.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
 
 **带可自定义图形界面和命令行版的桌面视频下载器**，基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 和 [ffmpeg](https://ffmpeg.org) 构建。粘贴链接，查看预览，挑选想要的内容，然后随时关注下载队列。
 
@@ -102,12 +102,12 @@ cargo build --release --locked --features gui --bin ytd-gui-mt
 
 分叉版本的分支：`multi-thread` 就是这个构建版本；`fixes` 是原程序，沿用它自己的名字，并带有[经得住糟糕线路的下载](#经得住糟糕线路的下载)和[一些小改进](#一些小改进)两节所述的内容；`main` 跟随原版。
 
-## 原始 readme
+## ytd 基础包使用手册
 
 | 平台&nbsp;/&nbsp;系统 | 如何获取 | 备注 |
 |---|---|---|
-| <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [发布版本](https://github.com/danted4/ytd/releases/latest)：`ytd-gui-x86_64-pc-windows-msvc.exe`（图形界面版）、`ytd-x86_64-pc-windows-msvc.exe`（命令行版） | Windows 10/11, x64 |
-| <img src="docs/os-macos.svg" alt="macOS" width="22" height="22" align="absmiddle">&nbsp;**[macOS](#macos)** | [发布版本](https://github.com/danted4/ytd/releases/latest)：`ytd-gui-<arch>-apple-darwin.app.zip`（图形界面版）、`ytd-<arch>-apple-darwin`（命令行版）；`aarch64` 或 `x86_64` | Apple silicon 和 Intel |
+| **[Windows](#windows)** | [发布版本](https://github.com/danted4/ytd/releases/latest)：`ytd-gui-x86_64-pc-windows-msvc.exe`（图形界面版）、`ytd-x86_64-pc-windows-msvc.exe`（命令行版） | Windows 10/11, x64 |
+| **[macOS](#macos)** | [发布版本](https://github.com/danted4/ytd/releases/latest)：`ytd-gui-<arch>-apple-darwin.app.zip`（图形界面版）、`ytd-<arch>-apple-darwin`（命令行版）；`aarch64` 或 `x86_64` | Apple silicon 和 Intel |
 | <img src="docs/os-linux.svg" alt="Linux" width="22" height="22" align="absmiddle">&nbsp;**[Linux](#linux)** | [发布版本](https://github.com/danted4/ytd/releases/latest)：`ytd-gui-x86_64-unknown-linux-gnu`（图形界面版）、`ytd-x86_64-unknown-linux-gnu`（命令行版） | x64；图形界面需要 GTK&nbsp;3 |
 
 **ytd 图形界面**
@@ -369,7 +369,3 @@ ytd 与 YouTube、Google、yt-dlp、FFmpeg 和 Deno 没有关联。它按原样�
 ## 许可证
 
 [ISC](LICENSE)
-
-## Star 历史
-
-[![Star History 图表](https://api.star-history.com/svg?repos=danted4/ytd&type=Date)](https://star-history.com/#danted4/ytd&Date)

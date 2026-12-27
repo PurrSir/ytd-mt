@@ -1,6 +1,6 @@
-# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-**English** | [Русский](readme.ru.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
+[English](readme.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Русский](readme.ru.md) | [Español](readme.es.md) | **العربية** | [Bahasa Indonesia](readme.id.md)
 
 **أداة تنزيل فيديو لسطح المكتب بواجهة رسومية يمكنك ضبطها وبواجهة سطر أوامر**، مبنية على [yt-dlp](https://github.com/yt-dlp/yt-dlp) و[ffmpeg](https://ffmpeg.org). الصق رابطًا، وشاهد المعاينة، واختر ما تريد، وتابع قائمة انتظار التنزيلات.
 
@@ -102,12 +102,12 @@ cargo build --release --locked --features gui --bin ytd-gui-mt
 
 فروع النسخة المتفرعة: `multi-thread` هو هذا البناء؛ و`fixes` هو البرنامج الأصلي بأسمائه الأصلية، مع ما هو مشروح في [تنزيل يصمد أمام اتصال سيئ](#تنزيل-يصمد-أمام-اتصال-سيئ) و[أشياء أصغر](#أشياء-أصغر)؛ و`main` يتبع الأصل.
 
-## ملف readme الأصلي
+## دليل حزمة ytd الأساسية
 
 | المنصة&nbsp;/&nbsp;النظام | كيف تحصل عليه | ملاحظات |
 |---|---|---|
-| <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [الإصدار](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (الواجهة الرسومية)، `ytd-x86_64-pc-windows-msvc.exe` (واجهة سطر الأوامر) | Windows 10/11، x64 |
-| <img src="docs/os-macos.svg" alt="macOS" width="22" height="22" align="absmiddle">&nbsp;**[macOS](#macos)** | [الإصدار](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (الواجهة الرسومية)، `ytd-<arch>-apple-darwin` (واجهة سطر الأوامر)؛ `aarch64` أو `x86_64` | Apple silicon وIntel |
+| **[Windows](#windows)** | [الإصدار](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (الواجهة الرسومية)، `ytd-x86_64-pc-windows-msvc.exe` (واجهة سطر الأوامر) | Windows 10/11، x64 |
+| **[macOS](#macos)** | [الإصدار](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (الواجهة الرسومية)، `ytd-<arch>-apple-darwin` (واجهة سطر الأوامر)؛ `aarch64` أو `x86_64` | Apple silicon وIntel |
 | <img src="docs/os-linux.svg" alt="Linux" width="22" height="22" align="absmiddle">&nbsp;**[Linux](#linux)** | [الإصدار](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-unknown-linux-gnu` (الواجهة الرسومية)، `ytd-x86_64-unknown-linux-gnu` (واجهة سطر الأوامر) | x64؛ الواجهة الرسومية تحتاج إلى GTK&nbsp;3 |
 
 **ytd بواجهته الرسومية**
@@ -369,7 +369,3 @@ ytd أداة عامة الغرض مبنية على yt-dlp. لا تنزّل إل�
 ## الترخيص
 
 [ISC](LICENSE)
-
-## سجل النجوم
-
-[![مخطط سجل النجوم](https://api.star-history.com/svg?repos=danted4/ytd&type=Date)](https://star-history.com/#danted4/ytd&Date)

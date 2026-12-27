@@ -1,6 +1,6 @@
-# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-**English** | [Русский](readme.ru.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
+[English](readme.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | **Русский** | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
 
 **Настольный загрузчик видео с настраиваемым графическим интерфейсом и консольной версией**, на [yt-dlp](https://github.com/yt-dlp/yt-dlp) и [ffmpeg](https://ffmpeg.org). Вставьте ссылку, посмотрите, что это за видео, выберите, что нужно, и следите за очередью загрузок.
 
@@ -102,12 +102,12 @@ cargo build --release --locked --features gui --bin ytd-gui-mt
 
 Ветки форка: `multi-thread` — эта сборка; `fixes` — оригинальная программа под своими именами с тем, о чём рассказано в разделах [Загрузка, которая переживает плохую линию](#загрузка-которая-переживает-плохую-линию) и [Мелочи](#мелочи); `main` повторяет оригинал.
 
-## Оригинальный readme
+## Руководство базового пакета ytd
 
 | Платформа&nbsp;/&nbsp;система | Как получить | Примечания |
 |---|---|---|
-| <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [Выпуск](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (с окном), `ytd-x86_64-pc-windows-msvc.exe` (консольная) | Windows 10/11, x64 |
-| <img src="docs/os-macos.svg" alt="macOS" width="22" height="22" align="absmiddle">&nbsp;**[macOS](#macos)** | [Выпуск](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (с окном), `ytd-<arch>-apple-darwin` (консольная); `aarch64` или `x86_64` | Apple silicon и Intel |
+| **[Windows](#windows)** | [Выпуск](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (с окном), `ytd-x86_64-pc-windows-msvc.exe` (консольная) | Windows 10/11, x64 |
+| **[macOS](#macos)** | [Выпуск](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (с окном), `ytd-<arch>-apple-darwin` (консольная); `aarch64` или `x86_64` | Apple silicon и Intel |
 | <img src="docs/os-linux.svg" alt="Linux" width="22" height="22" align="absmiddle">&nbsp;**[Linux](#linux)** | [Выпуск](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-unknown-linux-gnu` (с окном), `ytd-x86_64-unknown-linux-gnu` (консольная) | x64; программе с окном нужен GTK&nbsp;3 |
 
 **ytd с окном**
@@ -369,7 +369,3 @@ ytd не связан с YouTube, Google, yt-dlp, FFmpeg и Deno. Он пред�
 ## Лицензия
 
 [ISC](LICENSE)
-
-## История звёзд
-
-[![Star History Chart](https://api.star-history.com/svg?repos=danted4/ytd&type=Date)](https://star-history.com/#danted4/ytd&Date)

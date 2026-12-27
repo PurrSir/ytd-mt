@@ -1,6 +1,6 @@
-# ytd-mt &nbsp;  &nbsp; <a href="#windows"><img src="docs/os-windows.svg" alt="Windows" width="28" height="28" align="absmiddle"></a> <a href="#macos"><img src="docs/os-macos.svg" alt="macOS" width="28" height="28" align="absmiddle"></a> <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
+# ytd-mt &nbsp;  &nbsp; <a href="#linux"><img src="docs/os-linux.svg" alt="Linux" width="28" height="28" align="absmiddle"></a>
 
-**English** | [Русский](readme.ru.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Español](readme.es.md) | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
+[English](readme.md) | [中文（简体）](readme.zh-CN.md) | [हिन्दी](readme.hi.md) | [Русский](readme.ru.md) | **Español** | [العربية](readme.ar.md) | [Bahasa Indonesia](readme.id.md)
 
 **Descargador de vídeos de escritorio con una interfaz gráfica que puedes configurar y una interfaz de línea de comandos**, basado en [yt-dlp](https://github.com/yt-dlp/yt-dlp) y [ffmpeg](https://ffmpeg.org). Pega un enlace, mira la vista previa, elige lo que quieres y sigue la cola de descargas.
 
@@ -102,12 +102,12 @@ Los programas quedan en `target/release/ytd-mt` y `target/release/ytd-gui-mt`. N
 
 Las ramas del fork: `multi-thread` es esta compilación; `fixes` es el programa original, con sus propios nombres, más lo que se cuenta en [Una descarga que sobrevive a una mala conexión](#una-descarga-que-sobrevive-a-una-mala-conexión) y [Detalles menores](#detalles-menores); `main` sigue al original.
 
-## El readme original
+## Manual del paquete básico ytd
 
 | Plataforma&nbsp;/&nbsp;sistema | Cómo obtenerlo | Notas |
 |---|---|---|
-| <img src="docs/os-windows.svg" alt="Windows" width="22" height="22" align="absmiddle">&nbsp;**[Windows](#windows)** | [Última versión](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (interfaz gráfica), `ytd-x86_64-pc-windows-msvc.exe` (línea de comandos) | Windows 10/11, x64 |
-| <img src="docs/os-macos.svg" alt="macOS" width="22" height="22" align="absmiddle">&nbsp;**[macOS](#macos)** | [Última versión](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (interfaz gráfica), `ytd-<arch>-apple-darwin` (línea de comandos); `aarch64` o `x86_64` | Apple silicon e Intel |
+| **[Windows](#windows)** | [Última versión](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-pc-windows-msvc.exe` (interfaz gráfica), `ytd-x86_64-pc-windows-msvc.exe` (línea de comandos) | Windows 10/11, x64 |
+| **[macOS](#macos)** | [Última versión](https://github.com/danted4/ytd/releases/latest): `ytd-gui-<arch>-apple-darwin.app.zip` (interfaz gráfica), `ytd-<arch>-apple-darwin` (línea de comandos); `aarch64` o `x86_64` | Apple silicon e Intel |
 | <img src="docs/os-linux.svg" alt="Linux" width="22" height="22" align="absmiddle">&nbsp;**[Linux](#linux)** | [Última versión](https://github.com/danted4/ytd/releases/latest): `ytd-gui-x86_64-unknown-linux-gnu` (interfaz gráfica), `ytd-x86_64-unknown-linux-gnu` (línea de comandos) | x64; la interfaz gráfica necesita GTK&nbsp;3 |
 
 **Interfaz gráfica de ytd**
@@ -369,7 +369,3 @@ ytd no está afiliado a YouTube, Google, yt-dlp, FFmpeg ni Deno. Se ofrece tal c
 ## Licencia
 
 [ISC](LICENSE)
-
-## Historial de estrellas
-
-[![Gráfico del historial de estrellas](https://api.star-history.com/svg?repos=danted4/ytd&type=Date)](https://star-history.com/#danted4/ytd&Date)
